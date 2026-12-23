@@ -9,7 +9,7 @@
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230F4C5C'/%3E%3Cpath d='M6 6h9v9H6zM17 6h9v9h-9zM6 17h9v9H6z' fill='%23fff'/%3E%3Cpath d='M17 17h9v9h-9z' fill='%23F2A900'/%3E%3C/svg%3E">
 <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <main id="split">
@@ -87,6 +87,7 @@
         <p class="help" id="blocked-text"></p>
         <div class="row"><button class="btn" type="button" id="local-retry">Allow a local path and try again</button></div>
         <p class="note" id="blocked-details"></p>
+        <div class="row" id="blocked-log"></div>
       </div>
     </div>
 
@@ -111,6 +112,11 @@
         <button class="btn" id="download">Download</button>
         <button class="btn quiet" id="cancel-receive">Cancel</button>
       </div>
+      <p class="help" id="receive-near" hidden>You're on the same Wi-Fi, so your browser may ask for the microphone when you press Download. Allow it for the best speed. Browsers only reveal a device's Wi-Fi address to pages with that permission, and nothing is recorded.</p>
+      <div class="field" id="receive-far">
+        <p class="help">On the same Wi-Fi as the sender? Allow a local path before you download. It asks for the microphone, because browsers only reveal a device's Wi-Fi address to pages with that permission. Nothing is recorded.</p>
+        <button class="btn quiet" type="button" id="receive-local">Allow a local path</button>
+      </div>
       <p class="note">Only download files from someone you know.</p>
     </div>
 
@@ -119,6 +125,20 @@
   </section>
 
 </main>
+
+<button class="history-button" id="open-history" type="button">History and logs</button>
+
+<dialog id="history" aria-labelledby="history-title">
+  <h2 id="history-title">History and logs</h2>
+  <p class="lede">Kept only in this browser, for the last 50 transfers. Logs hold no codes, passwords, addresses or file names, so you can send one to get help.</p>
+  <p class="note" id="history-empty">No transfers yet.</p>
+  <ul id="history-list"></ul>
+  <div class="row" id="history-tools">
+    <button class="btn" type="button" id="download-logs">Download all logs</button>
+    <button class="btn quiet" type="button" id="clear-history">Clear history</button>
+  </div>
+  <div class="row"><button class="btn quiet" type="button" id="close-history">Close</button></div>
+</dialog>
 
 <template id="moving-template">
   <h2 class="moving-title"></h2>
@@ -132,11 +152,14 @@
     <div><dt>Speed is limited by</dt><dd class="limit">Working it out</dd></div>
   </dl>
   <p class="status" role="status"></p>
-  <button class="btn quiet stop">Stop transfer</button>
+  <div class="row">
+    <button class="btn go-local" type="button" hidden>Allow a local path</button>
+    <button class="btn quiet stop" type="button">Stop transfer</button>
+  </div>
 </template>
 
 <noscript><p class="noscript">Direct Drop needs JavaScript turned on.</p></noscript>
 <script src="vendor/peerjs.min.js"></script>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>
