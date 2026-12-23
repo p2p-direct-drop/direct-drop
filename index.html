@@ -9,7 +9,7 @@
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230F4C5C'/%3E%3Cpath d='M6 6h9v9H6zM17 6h9v9h-9zM6 17h9v9H6z' fill='%23fff'/%3E%3Cpath d='M17 17h9v9h-9z' fill='%23F2A900'/%3E%3C/svg%3E">
 <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <main id="split">
@@ -34,8 +34,34 @@
         <button class="btn" id="copy-link">Copy link</button>
         <button class="btn quiet" id="cancel-send">Cancel</button>
       </div>
+      <fieldset class="field">
+        <legend>Where are they?</legend>
+        <label class="choice"><input type="radio" name="where" id="where-far" checked> Different Wi-Fi, or not sure</label>
+        <label class="choice"><input type="radio" name="where" id="where-same"> Same Wi-Fi as this device</label>
+        <div id="local-help" hidden>
+          <p class="help">For the best speed, press the button and allow the microphone. Browsers only reveal a device's Wi-Fi address to pages with that permission. It is switched off again at once and nothing is recorded.</p>
+          <button class="btn quiet" type="button" id="local-allow">Allow a local path</button>
+        </div>
+      </fieldset>
+      <div class="field">
+        <label for="send-password">Password (optional)</label>
+        <input id="send-password" type="text" maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="send-password-help">
+        <p class="help" id="send-password-help">They'll have to type it before they see any files. Share it separately from the code.</p>
+      </div>
       <ul class="files" id="send-files"></ul>
       <p class="note" id="expiry"></p>
+    </div>
+
+    <div class="view" data-view="ask" hidden>
+      <h2 id="ask-title" tabindex="-1"></h2>
+      <p class="lede" id="ask-text" aria-live="polite"></p>
+      <p class="check"><span>Check number</span> <strong id="send-check"></strong></p>
+      <div class="row" id="ask-buttons">
+        <button class="btn" id="allow">Allow</button>
+        <button class="btn quiet" id="decline">Decline</button>
+      </div>
+      <p class="note" id="ask-note"></p>
+      <button class="btn quiet stop" id="cancel-ask">Cancel sending</button>
     </div>
 
     <div class="view" data-view="moving" hidden></div>
@@ -45,13 +71,30 @@
   <section class="side receive" id="receive" aria-labelledby="receive-title">
     <div class="view" data-view="idle">
       <h2 class="big" id="receive-title">Receive files</h2>
-      <p class="lede">Type the 6-digit code from the person sending.</p>
+      <p class="lede">Type the 6-digit code from the person sending, and your name so they know who is asking.</p>
       <form id="code-form" autocomplete="off">
         <label class="sr" for="code-input">6-digit code</label>
         <input id="code-input" class="code-input" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" placeholder="000 000" autocomplete="off" aria-describedby="code-error">
+        <div class="field name">
+          <label for="name-input">Your name</label>
+          <input id="name-input" type="text" maxlength="40" autocomplete="name" aria-describedby="code-error">
+        </div>
         <button class="btn" type="submit" id="find">Find files</button>
       </form>
       <p class="error" id="code-error" role="alert"></p>
+    </div>
+
+    <div class="view" data-view="wait" hidden>
+      <h2 id="wait-title" tabindex="-1"></h2>
+      <p class="lede" id="wait-text" aria-live="polite"></p>
+      <form class="field" id="password-form" autocomplete="off" hidden>
+        <label for="password-input">Password</label>
+        <input id="password-input" type="text" maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="password-error">
+        <p class="error" id="password-error" role="alert"></p>
+        <button class="btn" type="submit" id="unlock">Continue</button>
+      </form>
+      <p class="check"><span>Check number</span> <strong id="receive-check"></strong></p>
+      <button class="btn quiet stop" id="cancel-wait">Cancel</button>
     </div>
 
     <div class="view" data-view="found" hidden>
@@ -87,6 +130,6 @@
 
 <noscript><p class="noscript">Direct Drop needs JavaScript turned on.</p></noscript>
 <script src="vendor/peerjs.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
