@@ -22,7 +22,7 @@ const CONFIG = {
   laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
   localTry: 8000,            // on "Same Wi-Fi", look this long for a local path before using the internet
   codeMinutes: 10,           // an unused code stops working after this long
-  blockedAfter: 15_000,      // someone found us but no connection opened for this long = blocked
+  blockedAfter: 12_000,      // someone found us but no connection opened for this long = blocked
   passwordTries: 5,          // wrong passwords allowed before the code stops working
   prefix: 'direct-drop-v2-', // keeps our codes apart from other apps on the same server
   signal: {},                // {} = PeerJS's free public server; or { host, port, path, secure } for your own
@@ -903,7 +903,7 @@ class Receiver {
     if (this.beat) { this.say({ t: 'beat' }); if (this.saver && this.saved > this.reported) { this.reported = this.saved; this.say({ t: 'saved', at: this.saved, unsaved: this.next - this.saved }); } }
 
     if (!this.checked) { // first connection
-      if (now - this.connectAt > 25_000) {
+      if (now - this.connectAt > 15_000) {
         const answered = Boolean(this.control?.peerConnection?.remoteDescription);
         const paths = describePaths(this.control);
         this.end();
