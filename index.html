@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Direct Drop: send files browser to browser</title>
+<meta name="description" content="Send files of any size straight to another person's browser with a 6-digit code. No account, no install.">
+<meta name="theme-color" content="#0F4C5C">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230F4C5C'/%3E%3Cpath d='M6 6h9v9H6zM17 6h9v9h-9zM6 17h9v9H6z' fill='%23fff'/%3E%3Cpath d='M17 17h9v9h-9z' fill='%23F2A900'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="split">
+
+  <section class="side send" id="send" aria-labelledby="send-title">
+    <div class="view" data-view="idle">
+      <h1 id="send-title">Send files</h1>
+      <p class="lede">They go straight from this browser to the other person's. Nothing is stored in between.</p>
+      <label class="drop" id="drop">
+        <input type="file" id="picker" multiple>
+        <span class="drop-main">Choose files</span>
+        <span class="drop-sub">or drop them anywhere on this page</span>
+      </label>
+      <p class="error" id="send-error" role="alert"></p>
+    </div>
+
+    <div class="view" data-view="code" hidden>
+      <h2>Give them this code</h2>
+      <p class="code" id="code" aria-live="polite">&nbsp;</p>
+      <p class="lede">They open this same page and type it in. Or send them the link, which has the code built in.</p>
+      <div class="row">
+        <button class="btn" id="copy-link">Copy link</button>
+        <button class="btn quiet" id="cancel-send">Cancel</button>
+      </div>
+      <ul class="files" id="send-files"></ul>
+      <p class="note" id="expiry"></p>
+    </div>
+
+    <div class="view" data-view="moving" hidden></div>
+    <div class="view" data-view="end" hidden></div>
+  </section>
+
+  <section class="side receive" id="receive" aria-labelledby="receive-title">
+    <div class="view" data-view="idle">
+      <h2 class="big" id="receive-title">Receive files</h2>
+      <p class="lede">Type the 6-digit code from the person sending.</p>
+      <form id="code-form" autocomplete="off">
+        <label class="sr" for="code-input">6-digit code</label>
+        <input id="code-input" class="code-input" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" placeholder="000 000" autocomplete="off" aria-describedby="code-error">
+        <button class="btn" type="submit" id="find">Find files</button>
+      </form>
+      <p class="error" id="code-error" role="alert"></p>
+    </div>
+
+    <div class="view" data-view="found" hidden>
+      <h2 id="found-title">Ready to download</h2>
+      <ul class="files" id="receive-files"></ul>
+      <p class="warn" id="memory-warning" hidden></p>
+      <div class="row">
+        <button class="btn" id="download">Download</button>
+        <button class="btn quiet" id="cancel-receive">Cancel</button>
+      </div>
+      <p class="note">Only download files from someone you know.</p>
+    </div>
+
+    <div class="view" data-view="moving" hidden></div>
+    <div class="view" data-view="end" hidden></div>
+  </section>
+
+</main>
+
+<template id="moving-template">
+  <h2 class="moving-title"></h2>
+  <p class="moving-name"></p>
+  <canvas class="map" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Transfer progress"></canvas>
+  <p class="figures"><strong class="percent">0%</strong> <span class="amount"></span></p>
+  <dl class="stats">
+    <div><dt>Speed</dt><dd class="speed">Starting</dd></div>
+    <div><dt>Time left</dt><dd class="left">Working it out</dd></div>
+    <div><dt>Route</dt><dd class="route">Connecting</dd></div>
+  </dl>
+  <p class="status" role="status"></p>
+  <button class="btn quiet stop">Stop transfer</button>
+</template>
+
+<noscript><p class="noscript">Direct Drop needs JavaScript turned on.</p></noscript>
+<script src="vendor/peerjs.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
