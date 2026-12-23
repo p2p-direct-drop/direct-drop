@@ -18,6 +18,10 @@ The sender picks one under the code. "Same Wi-Fi" looks for a path inside the ne
 
 During a transfer the page shows what limits the speed: the network, reading the file, or saving it.
 
+## History and logs
+
+"History and logs" lists the last 50 transfers with their date, size, average speed, route and result. Each one has a log that can be copied and sent to someone for help. Both are kept only in that browser and are never uploaded. Logs leave out codes, passwords, addresses, file names and people's names.
+
 ## Who is on the other side
 
 - A name can be faked, so the **check number** is what proves who is asking. It comes from one-time keys made by the two browsers, and those keys also sign the connection's certificates. If someone sits in between, the page closes the connection or the numbers differ.

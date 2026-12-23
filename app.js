@@ -103,6 +103,123 @@ document.addEventListener('visibilitychange', () => {
   if (keepAwake.wanted && document.visibilityState === 'visible') keepAwake.on();
 });
 
+/* ---------- history and logs ---------- */
+
+// One record per transfer, kept only in this browser. The log never holds codes, passwords, addresses,
+// file names or people's names, so it can be sent to someone for help.
+const VERSION = '5';
+const STORE = 'direct-drop:transfer:';
+const KEEP_RECORDS = 50;
+const KEEP_LINES = 400;
+
+// A last net under the log lines, because browser error texts can quote addresses or codes.
+const scrub = (text) => String(text)
+  .replace(/direct-drop-v\d+-\d{6}/g, '[code]')
+  .replace(/[\w-]+\.local\b/g, '[address]')
+  .replace(/(?<!\/)\b\d{1,3}(\.\d{1,3}){3}\b/g, '[address]') // not versions such as Chrome/159.0.0.0
+  .replace(/\b(?:[\da-f]{1,4}:){3,}[\da-f:]*/gi, '[address]');
+
+class Record {
+  constructor(direction, files = []) {
+    this.data = { id: `${Date.now()}-${randomHex(3)}`, at: Date.now(), direction, result: 'Unfinished', bytes: 0, lines: [] };
+    this.about(files);
+    this.log(`Direct Drop ${VERSION}, ${direction}`);
+    this.log(`Browser: ${navigator.userAgent}${navigator.brave ? ' (Brave)' : ''}`);
+    const { type, effectiveType } = navigator.connection ?? {};
+    if (type || effectiveType) this.log(`Network type: ${[type, effectiveType].filter(Boolean).join(', ')}`);
+  }
+
+  about(files, person) {
+    Object.assign(this.data, { files: files.slice(0, 20).map((f) => f.name), count: files.length, total: sum(files) });
+    if (person) this.data.person = person;
+  }
+
+  log(text) {
+    const { lines } = this.data;
+    lines.push([Date.now(), scrub(text)]);
+    if (lines.length > KEEP_LINES) lines.splice(20, 1); // keep how it started and how it ended
+    this.save();
+  }
+
+  begin() { this.data.startedAt ??= Date.now(); }
+
+  end(result, text, bytes = 0) {
+    if (this.data.endedAt) return;
+    Object.assign(this.data, { result, reason: text, bytes, endedAt: Date.now() });
+    this.log(`${result}: ${text} (${formatSize(bytes)} of ${formatSize(this.data.total ?? 0)}, average ${averageSpeed(this.data)})`);
+    this.write();
+  }
+
+  save() { this.timer ??= setTimeout(() => this.write(), 1000); }
+
+  write() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    try {
+      localStorage.setItem(STORE + this.data.id, JSON.stringify(this.data));
+      for (const old of loadRecords().slice(KEEP_RECORDS)) localStorage.removeItem(STORE + old.id);
+    } catch { /* storage is full or switched off: transfers matter more than logs */ }
+  }
+}
+
+function loadRecords() {
+  const records = [];
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(STORE)) continue;
+      try { records.push(JSON.parse(localStorage.getItem(key))); } catch { localStorage.removeItem(key); }
+    }
+  } catch { /* storage is switched off */ }
+  return records.sort((a, b) => b.at - a.at);
+}
+
+// From pressing Download to the end, pauses included.
+function averageSpeed({ startedAt, endedAt, bytes }) {
+  return startedAt && bytes ? `${formatSize(bytes / Math.max(0.001, (endedAt - startedAt) / 1000))}/s` : 'none';
+}
+
+function logText({ lines }) {
+  return lines.map(([at, text]) => `${new Date(at).toISOString()}  ${text}`).join('\n');
+}
+
+// Notes how each transfer ended, then lets the page show it.
+function recorded(ui, record, transfer) {
+  const results = { finished: 'Finished', stopped: 'Stopped', failed: 'Failed', notFound: 'Not connected', blocked: 'Blocked' };
+  const wrapped = { ...ui };
+  for (const [name, result] of Object.entries(results)) {
+    if (!ui[name]) continue;
+    wrapped[name] = (...args) => {
+      const { saved } = transfer();
+      if (name === 'blocked' && transfer() instanceof Sender) record.log('Someone found this code, but no connection opened');
+      else record.end(result, name === 'finished' ? 'all files saved' : String(args[0]), saved);
+      return ui[name].apply(wrapped, args);
+    };
+  }
+  return wrapped;
+}
+
+const logProblem = (text) => { if (active?.record && !active.over) active.record.log(`Page error: ${text}`); };
+addEventListener('error', (event) => logProblem(event.message));
+addEventListener('unhandledrejection', (event) => logProblem(event.reason?.message ?? event.reason));
+addEventListener('pagehide', () => active?.record?.write());
+
+// A relay or address server that refuses or can't be reached shows up here. Only the kind of server is noted.
+function logServerErrors(pc, record) {
+  const seen = new Set();
+  pc?.addEventListener('icecandidateerror', ({ errorCode, errorText, url }) => {
+    const text = `${/^turns?:/.test(url) ? 'Relay' : 'Address'} server error ${errorCode}${/tcp/.test(url) ? ' over TCP' : ''}: ${errorText || 'no reply'}`;
+    if (!seen.has(text)) { seen.add(text); record.log(text); }
+  });
+}
+
+function logConnection(connection, record) {
+  const pc = connection.peerConnection;
+  if (!pc) return;
+  logServerErrors(pc, record);
+  pc.addEventListener('iceconnectionstatechange', () => record.log(`First connection: ${pc.iceConnectionState}. Paths: ${describePaths(connection)}`));
+  connection.on('open', async () => { record.log(`First connection open. Route: ${(await routeOf(pc).catch(() => null))?.text ?? 'unknown'}`); });
+}
+
 /* ---------- connections ---------- */
 
 // With no servers to ask, a connection can only use addresses inside the same network.
@@ -118,10 +235,24 @@ const newPeer = (id) => {
   return id ? new peerjs.Peer(id, options) : new peerjs.Peer(options);
 };
 
+async function routeOf(pc) {
+  const stats = await pc.getStats();
+  let pair;
+  stats.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
+  if (!pair) stats.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+  if (!pair) return null;
+  const kinds = [stats.get(pair.localCandidateId)?.candidateType, stats.get(pair.remoteCandidateId)?.candidateType];
+  const delay = Math.round((pair.currentRoundTripTime ?? 0) * 1000);
+  if (kinds.includes('relay')) return { kind: 'relay', delay, text: `Relay, slower (${delay} ms)` };
+  if (kinds.includes('srflx')) return { kind: 'internet', delay, text: `Direct, over the internet (${delay} ms)` };
+  if (kinds.every((k) => k === 'host')) return { kind: 'local', delay, text: `Direct, same network (${delay} ms)` };
+  return { kind: 'direct', delay, text: `Direct (${delay} ms)` };
+}
+
 // A set of parallel WebRTC connections. The sender offers, the receiver answers.
 class Lanes {
-  constructor({ epoch, localOnly, say, onOpen, onData, onRoom, onLost }) {
-    Object.assign(this, { epoch, localOnly, say, onOpen, onData, onRoom, onLost });
+  constructor({ record, epoch, localOnly, say, onOpen, onData, onRoom, onLost }) {
+    Object.assign(this, { record, epoch, localOnly, say, onOpen, onData, onRoom, onLost });
     this.lanes = [];
     this.closed = false;
   }
@@ -143,6 +274,7 @@ class Lanes {
     pc.onicecandidate = ({ candidate }) => {
       if (candidate) this.say({ t: 'ice', e: this.epoch, i, c: candidate.toJSON() });
     };
+    if (i === 0) logServerErrors(pc, this.record);
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.drop(lane); };
     pc.ondatachannel = ({ channel }) => this.wire(lane, channel);
     this.lanes[i] = lane;
@@ -153,7 +285,7 @@ class Lanes {
     lane.channel = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = CONFIG.laneBuffer / 2;
-    channel.onopen = () => { if (!this.closed) { this.opened = true; this.onOpen?.(lane); } };
+    channel.onopen = () => { if (!this.closed) { if (!this.opened) this.record.log(`Round ${this.epoch}: first lane open${this.localOnly ? ', local only' : ''}`); this.opened = true; this.onOpen?.(lane); } };
     channel.onmessage = ({ data }) => { if (!this.closed) this.onData?.(data); };
     channel.onbufferedamountlow = () => this.onRoom?.();
     channel.onclose = () => this.drop(lane);
@@ -198,27 +330,17 @@ class Lanes {
   }
 
   async route() {
-    for (const { pc, channel } of this.lanes) {
-      if (channel?.readyState !== 'open') continue;
-      const stats = await pc.getStats();
-      let pair;
-      stats.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
-      if (!pair) stats.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
-      if (!pair) return null;
-      const kinds = [stats.get(pair.localCandidateId)?.candidateType, stats.get(pair.remoteCandidateId)?.candidateType];
-      const delay = Math.round((pair.currentRoundTripTime ?? 0) * 1000);
-      if (kinds.includes('relay')) return { kind: 'relay', delay, text: `Relay, slower (${delay} ms)` };
-      if (kinds.includes('srflx')) return { kind: 'internet', delay, text: `Direct, over the internet (${delay} ms)` };
-      if (kinds.every((k) => k === 'host')) return { kind: 'local', delay, text: `Direct, same network (${delay} ms)` };
-      return { kind: 'direct', delay, text: `Direct (${delay} ms)` };
-    }
-    return null;
+    const lane = this.lanes.find(({ channel }) => channel?.readyState === 'open');
+    return lane ? routeOf(lane.pc) : null;
   }
+
+  get openCount() { return this.lanes.filter((lane) => lane?.channel?.readyState === 'open').length; }
 
   // One lane can go without the rest: whatever it was carrying is sent again on another one.
   drop(lane) {
     if (this.closed || lane.gone) return;
     lane.gone = true;
+    this.record.log(`Round ${this.epoch}: lane ${lane.i} lost (${lane.pc.connectionState}), ${this.openCount} open`);
     if (lane.channel) lane.channel.onclose = null;
     lane.pc.close();
     if (this.lanes.every((l) => !l || l.gone)) this.lost();
@@ -332,7 +454,8 @@ function describePaths(connection) {
 class Sender {
   constructor(files, ui) {
     this.files = files;
-    this.ui = ui;
+    this.record = new Record('sending', files);
+    this.ui = recorded(ui, this.record, () => this);
     this.total = sum(files);
     this.sent = 0;
     this.saved = 0;
@@ -355,7 +478,11 @@ class Sender {
     everyHalfSecond.add(this.tick);
     // Switching Wi-Fi or a VPN, or a phone putting the page to sleep, can cut us off from the introduction
     // server without telling us. The code would then look fine but lead nowhere, so sign in again.
-    this.onNetwork = () => { if (this.expires && !this.over) this.peer.disconnect(); };
+    this.onNetwork = () => {
+      if (!this.expires || this.over) return;
+      this.record.log('Network changed or page woke up: signing in again');
+      this.peer.disconnect();
+    };
     this.onVisible = () => {
       if (document.visibilityState === 'hidden') this.hiddenAt = Date.now();
       else if (Date.now() - (this.hiddenAt ?? Date.now()) > 5000) this.onNetwork();
@@ -374,11 +501,13 @@ class Sender {
     peer.on('open', () => {
       if (this.over || this.expires) return;
       this.expires = Date.now() + CONFIG.codeMinutes * 60_000;
+      this.record.log('Code ready');
       this.ui.code(this.code);
     });
     peer.on('connection', (connection) => this.greet(connection));
     peer.on('error', (error) => {
       if (this.over) return;
+      this.record.log(`Introduction server: ${error.type}`);
       if (error.type === 'unavailable-id' && !this.expires) { peer.destroy(); this.register(); return; }
       if (!this.expires) {
         this.finish();
@@ -388,6 +517,8 @@ class Sender {
   }
 
   greet(connection) {
+    this.record.log('Someone used the code');
+    logConnection(connection, this.record);
     setTimeout(() => { if (!connection.open && !this.over && !this.control) this.ui.blocked(); }, CONFIG.blockedAfter);
     inOrder(connection, (message) => this.hear(connection, message), () => this.refuse(connection, 'unsafe'));
     connection.on('close', () => {
@@ -436,6 +567,7 @@ class Sender {
     const mine = await signConnection(session, connection, 'sender');
     if (this.control !== connection || this.over) return;
     this.session = session;
+    this.record.log('Receiver proven, waiting for Allow');
     connection.send({ t: 'check', name: this.guest.name, proof: mine });
     this.ui.asking(this.guest.name, session.check, Boolean(this.password));
   }
@@ -444,6 +576,7 @@ class Sender {
     const { session, control } = this;
     if (!session || this.allowed || this.over) return;
     this.allowed = true;
+    this.record.log(`Allowed${this.password ? ', password needed' : ''}`);
     if (!this.password) { this.admit(); return; }
     this.ui.passwordWait(this.guest.name);
     const key = await passwordKey(this.password, session);
@@ -463,6 +596,7 @@ class Sender {
       return;
     }
     this.wrong += 1;
+    this.record.log(`Wrong password, try ${this.wrong}`);
     const left = CONFIG.passwordTries - this.wrong;
     if (left > 0) { connection.send({ t: 'wrong', left }); return; }
     connection.send({ t: 'no', why: 'password' });
@@ -472,6 +606,7 @@ class Sender {
 
   admit(proof) {
     this.admitted = true;
+    this.record.about(this.files, this.guest.name);
     const list = this.files.map((f) => ({ name: f.name, size: f.size }));
     // Long file lists are split up, because one control message has a size limit.
     for (let i = 0; i < list.length; i += 25) this.say({ t: 'files', part: list.slice(i, i + 25) });
@@ -494,6 +629,7 @@ class Sender {
 
   refuse(connection, why) {
     if (!connection || this.over) return;
+    this.record.log(`Turned away: ${why}`);
     try { connection.send({ t: 'no', why }); } catch { /* already gone */ }
     setTimeout(() => connection.close(), 1000);
     if (connection !== this.control) return;
@@ -507,6 +643,8 @@ class Sender {
   }
 
   start({ from, e }) {
+    this.record.begin();
+    this.record.log(`Round ${e}: sending from ${formatSize(from)}${this.near ? ', Same Wi-Fi' : ''}`);
     this.lanes?.close();
     if (!this.started) { this.started = true; keepAwake.on(); this.ui.moving(this); }
     this.sent = from;
@@ -515,13 +653,14 @@ class Sender {
     this.flying.clear();
     const { near } = this;
     const lanes = new Lanes({
+      record: this.record,
       epoch: e,
       localOnly: near,
       say: (m) => this.say(m),
       onOpen: () => { if (!lanes.pumping) { lanes.pumping = true; this.pump(lanes); } this.bell.ring(); },
       onRoom: () => this.bell.ring(),
       onLost: () => {
-        if (near && !lanes.opened) { this.near = false; this.detour = true; }
+        if (near && !lanes.opened) { this.near = false; this.detour = true; this.record.log('No local path found, using the internet'); }
         this.say({ t: 'lanes-lost', e });
         this.pause();
       },
@@ -585,8 +724,11 @@ class Sender {
             const since = performance.now();
             // A full window means the receiver is behind: on saving if pieces pile up there, else on lost ones.
             const saving = at + length - this.saved > CONFIG.window && this.unsaved > CONFIG.window / 4;
+            const kind = saving ? 'save' : 'network';
+            this.waiting = { kind, since };
             await this.bell.wait();
-            this.waits[saving ? 'save' : 'network'] += performance.now() - since;
+            this.waits[kind] += performance.now() - since;
+            this.waiting = null;
           }
           try { channel.send(numbered(at, new Uint8Array(block.data, p, length))); } catch { lanes.lost(); return; }
           this.flying.set(at, { length, channel, sentAt: Date.now() });
@@ -606,6 +748,7 @@ class Sender {
 
   pause() {
     if (this.over) return;
+    if (!this.paused) this.record.log(`Paused at ${formatSize(this.saved)}`);
     this.lanes?.close();
     this.paused = true;
     this.bell.ring();
@@ -640,7 +783,9 @@ class Sender {
   // What the last few seconds were mostly spent waiting for.
   judge() {
     if (!this.started || this.paused) { this.limit = null; return; }
-    const [[name, most]] = Object.entries(this.waits).sort((a, b) => b[1] - a[1]);
+    const waits = { ...this.waits };
+    if (this.waiting) waits[this.waiting.kind] += performance.now() - this.waiting.since;
+    const [[name, most]] = Object.entries(waits).sort((a, b) => b[1] - a[1]);
     this.limit = most > 200 ? name : 'device'; // hardly any waiting: this page is working as fast as it can
     for (const key of Object.keys(this.waits)) this.waits[key] *= 0.7;
   }
@@ -709,7 +854,8 @@ class Receiver {
   constructor(code, name, ui) {
     this.code = code;
     this.name = cleanPerson(name);
-    this.ui = ui;
+    this.record = new Record('receiving');
+    this.ui = recorded(ui, this.record, () => this);
     this.files = [];
     this.next = 0;          // every byte before this has arrived
     this.early = new Map(); // pieces that arrived ahead of their turn
@@ -733,6 +879,7 @@ class Receiver {
       this.peer = newPeer();
       this.peer.on('open', () => this.dial());
       this.peer.on('error', (error) => {
+        if (!this.over) this.record.log(`Introduction server: ${error.type}`);
         if (this.over || this.session) return; // while reconnecting, tick() simply tries again
         if (error.type === 'peer-unavailable') this.giveUp('No files under that code. Check the digits, or ask for a new code.');
         else if (!this.control?.open) this.giveUp('Could not connect. Check your internet connection and try again.');
@@ -745,6 +892,8 @@ class Receiver {
     if (this.over || this.control?.open) return;
     const connection = this.peer.connect(CONFIG.prefix + this.code, { reliable: true, serialization: 'json' });
     this.control = connection;
+    this.record.log('Calling the sender');
+    logConnection(connection, this.record);
     let list = [];
     connection.on('open', async () => {
       if (this.control !== connection) { connection.close(); return; }
@@ -790,6 +939,7 @@ class Receiver {
     if (!this.session || this.checked) return;
     if (!await isConnectionSigned(this.session, connection, 'sender', proof)) throw new Error('Someone in between');
     this.checked = true;
+    this.record.log('Sender proven, waiting to be allowed');
     this.ui.waiting(this.session.check);
   }
 
@@ -799,6 +949,7 @@ class Receiver {
   }
 
   refused(why) {
+    this.record.log(`Turned away: ${why}`);
     // After a dropped connection the old one may still count as open over there, so keep trying.
     if (this.started) { this.dropped(); return; }
     if (why === 'unsafe') this.unsafe();
@@ -823,11 +974,15 @@ class Receiver {
     this.admitted = true;
     this.files = list.slice(0, count).map(({ name, size }) => ({ name: cleanName(name), size: Number(size) }));
     this.total = sum(this.files);
+    this.record.about(this.files);
+    this.record.log(`Allowed in: ${this.files.length} file(s), ${formatSize(this.total)}`);
     this.ui.found(this);
   }
 
   async begin() {
     this.started = true;
+    this.record.begin();
+    diskReady.then((worker) => this.record.log(worker ? 'Saving straight to disk' : 'Saving through memory: no service worker'));
     keepAwake.on();
     this.saver = new Saver(this.files, {
       onSaved: () => this.report(),
@@ -847,7 +1002,9 @@ class Receiver {
     this.paused = false;
     this.lastPiece = Date.now();
     this.movedAt = Date.now();
+    this.record.log(`Round ${this.epoch}: receiving from ${formatSize(this.next)}`);
     this.lanes = new Lanes({
+      record: this.record,
       epoch: this.epoch,
       say: (m) => this.say(m),
       onOpen: () => { this.lastPiece = Date.now(); },
@@ -883,6 +1040,7 @@ class Receiver {
       if (gaps.length === 50) break;
     }
     if (!gaps.length) gaps.push([from, this.total]); // nothing arrived early: the very last pieces are missing
+    this.askedAgain = (this.askedAgain ?? 0) + 1;
     this.say({ t: 'missing', gaps });
   }
 
@@ -895,6 +1053,7 @@ class Receiver {
   say(message) { if (this.control?.open) this.control.send(message); }
 
   dropped() {
+    this.record.log(`Connection to the sender lost at ${formatSize(this.saved)}`);
     const old = this.control;
     this.control = null;
     old?.close();
@@ -1121,6 +1280,8 @@ function showEnd(side, title, text, button) {
   again.textContent = button;
   again.onclick = () => { active = null; show(side, 'idle'); };
   row.append(again);
+  const [latest] = loadRecords();
+  if (latest) row.append(copyLogButton(latest.id, 'btn quiet'));
   view.replaceChildren(heading, body, row);
   stopDrawing?.();
   show(side, 'end');
@@ -1146,6 +1307,7 @@ function showMoving(side, transfer) {
   part('moving-title').textContent = verb;
   part('moving-name').textContent = describe(transfer.files);
   part('stop').onclick = () => {
+    transfer.record.end('Stopped', 'on this device', transfer.saved);
     transfer.stop();
     showEnd(side, 'Transfer stopped', sending ? 'The other person may have an incomplete file.' : 'The unfinished file was not kept.', sending ? 'Send files' : 'Receive files');
   };
@@ -1157,6 +1319,7 @@ function showMoving(side, transfer) {
   const colours = { empty: style.getPropertyValue('--cell'), done: style.getPropertyValue('--cell-done'), flying: style.getPropertyValue('--amber') };
   let route = null;
   let routeAskedAt = 0;
+  let sampledAt = performance.now();
 
   const update = () => {
     const { total } = transfer;
@@ -1202,6 +1365,11 @@ function showMoving(side, transfer) {
       }
     }
     drawMap(map, share, total ? ahead / total : 1, colours);
+    if (route) transfer.record.data.route = route.text;
+    if (now - sampledAt > 10_000) {
+      sampledAt = now;
+      transfer.record.log(`${formatSize(done)}, ${transfer.paused ? 'paused' : `${formatSize(speed)}/s`}, ${route?.text ?? 'no route'}, ${transfer.lanes?.openCount ?? 0} lanes, limited by ${transfer.limit ?? 'unknown'}${transfer.askedAgain ? `, asked again ${transfer.askedAgain} times` : ''}`);
+    }
   };
   everyHalfSecond.add(update);
   const onResize = () => update();
@@ -1332,7 +1500,7 @@ $('#decline').addEventListener('click', () => active?.decline());
 $('#cancel-ask').addEventListener('click', () => $('#cancel-send').click());
 
 $('#picker').addEventListener('change', (event) => { startSending(event.target.files); event.target.value = ''; });
-$('#cancel-send').addEventListener('click', () => { everyHalfSecond.delete(expiryTimer); active?.stop(); active = null; show('send', 'idle'); });
+$('#cancel-send').addEventListener('click', () => { active?.record.end('Cancelled', 'on this device'); everyHalfSecond.delete(expiryTimer); active?.stop(); active = null; show('send', 'idle'); });
 
 let dragDepth = 0;
 const hasFiles = (event) => event.dataTransfer?.types.includes('Files');
@@ -1429,6 +1597,7 @@ function startReceiving(code, name) {
         $('#local-retry').disabled = false;
         startReceiving(code, name);
       };
+      $('#blocked-log').replaceChildren(copyLogButton(loadRecords()[0]?.id, 'btn quiet'));
       $('#local-retry').focus();
     },
     moving(r) { showMoving('receive', r); },
@@ -1455,7 +1624,75 @@ $('#password-form').addEventListener('submit', (event) => {
   active.tryPassword(password);
 });
 $('#cancel-wait').addEventListener('click', () => $('#cancel-receive').click());
-$('#cancel-receive').addEventListener('click', () => { active?.end(); active = null; show('receive', 'idle'); });
+$('#cancel-receive').addEventListener('click', () => { active?.record.end('Cancelled', 'on this device'); active?.end(); active = null; show('receive', 'idle'); });
+
+/* history */
+
+function copyLogButton(id, className) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = 'Copy log';
+  button.onclick = async () => {
+    const record = loadRecords().find((one) => one.id === id);
+    if (!record) return;
+    try { await navigator.clipboard.writeText(logText(record)); button.textContent = 'Log copied'; }
+    catch { download(`direct-drop-log-${id}.txt`, logText(record)); button.textContent = 'Log downloaded'; }
+    setTimeout(() => { button.textContent = 'Copy log'; }, 2000);
+  };
+  return button;
+}
+
+function download(name, text) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+}
+
+function showHistory() {
+  active?.record.write();
+  const records = loadRecords();
+  $('#history-empty').hidden = records.length > 0;
+  $('#history-tools').hidden = records.length === 0;
+  $('#history-list').replaceChildren(...records.map((record) => {
+    const item = document.createElement('li');
+    const line = (className, text) => { const p = document.createElement('p'); p.className = className; p.textContent = text; item.append(p); };
+    const running = active?.record.data.id === record.id && !record.endedAt;
+    const names = record.count === 1 ? record.files[0] : record.count ? `${record.count} files` : 'no files seen yet';
+    line('what', `${record.direction === 'sending' ? 'Sending' : 'Receiving'}: ${names}${record.person ? `, to ${record.person}` : ''}`);
+    line('when', new Date(record.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }));
+    line('how', [
+      running ? 'In progress' : record.result,
+      !record.total ? null : record.bytes < record.total ? `${formatSize(record.bytes)} of ${formatSize(record.total)}` : formatSize(record.total),
+      record.endedAt && record.bytes ? `average ${averageSpeed(record)}` : null,
+      record.route,
+    ].filter(Boolean).join(' \u00b7 '));
+    item.append(copyLogButton(record.id, 'link'));
+    return item;
+  }));
+  $('#history').showModal();
+}
+
+$('#open-history').addEventListener('click', showHistory);
+$('#close-history').addEventListener('click', () => $('#history').close());
+$('#download-logs').addEventListener('click', () => {
+  download('direct-drop-logs.txt', loadRecords().map((record) => `===== ${new Date(record.at).toISOString()} =====\n${logText(record)}`).join('\n\n'));
+});
+$('#clear-history').addEventListener('click', () => {
+  if ($('#clear-history').dataset.sure) {
+    for (const { id } of loadRecords()) localStorage.removeItem(STORE + id);
+    delete $('#clear-history').dataset.sure;
+    $('#clear-history').textContent = 'Clear history';
+    showHistoryAgain();
+    return;
+  }
+  $('#clear-history').dataset.sure = 'yes';
+  $('#clear-history').textContent = 'Press again to delete it all';
+  setTimeout(() => { delete $('#clear-history').dataset.sure; $('#clear-history').textContent = 'Clear history'; }, 4000);
+});
+function showHistoryAgain() { $('#history').close(); showHistory(); }
 
 function openFromLink() {
   const match = location.hash.match(/^#(\d{6})$/);
