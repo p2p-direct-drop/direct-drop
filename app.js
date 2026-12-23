@@ -16,17 +16,26 @@ const CONFIG = {
   // people are. Many lanes keep the total up.
   // window = how far the sender may run ahead of what the receiver has saved.
   lanes: 48,
-  relayLanes: 6,             // how many of them may fall back to a relay server
+  relayLanes: 16,            // how many of them may fall back to the relay
   window: 128 * MB,
   piece: 32 * KB,            // size of one numbered piece
   laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
   localTry: 8000,            // on "Same Wi-Fi", look this long for a local path before using the internet
   codeMinutes: 10,           // an unused code stops working after this long
-  blockedAfter: 12_000,      // someone found us but no connection opened for this long = blocked
+  blockedAfter: 22_000,      // someone found us but no connection opened for this long = blocked
   passwordTries: 5,          // wrong passwords allowed before the code stops working
   prefix: 'direct-drop-v2-', // keeps our codes apart from other apps on the same server
   signal: {},                // {} = PeerJS's free public server; or { host, port, path, secure } for your own
-  iceServers: null,          // null = PeerJS defaults; or a list with your own STUN/TURN relay
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' }, // tells each side its own public address
+    {
+      // The relay, used only when there is no direct path. Anyone can read these details here, so the
+      // account behind them is used for nothing else. Files stay encrypted on the way through.
+      urls: ['turn:free.expressturn.com:3478', 'turn:free.expressturn.com:3478?transport=tcp'],
+      username: '000000002113504768',
+      credential: 'o1gfEWrYIRGyz6bDBKtXI3xdbqw=',
+    },
+  ],
 };
 const HEADER = 8;
 const DEAD_AFTER = 10_000;   // no word from the other side for this long = connection lost
@@ -97,9 +106,9 @@ document.addEventListener('visibilitychange', () => {
 /* ---------- connections ---------- */
 
 // With no servers to ask, a connection can only use addresses inside the same network.
-// Only the first few lanes may use a relay: it is a shared server, and more lanes don't make it faster.
+// Only some lanes may use the relay, because each one takes up a place on that server.
 function rtcConfig({ localOnly = false, relay = true } = {}) {
-  const servers = CONFIG.iceServers ?? peerjs.util.defaultConfig.iceServers;
+  const servers = CONFIG.iceServers;
   if (localOnly) return { iceServers: [] };
   return { iceServers: relay ? servers : servers.filter(({ urls }) => ![urls].flat().some((url) => /^turns?:/.test(url))) };
 }
@@ -903,7 +912,7 @@ class Receiver {
     if (this.beat) { this.say({ t: 'beat' }); if (this.saver && this.saved > this.reported) { this.reported = this.saved; this.say({ t: 'saved', at: this.saved, unsaved: this.next - this.saved }); } }
 
     if (!this.checked) { // first connection
-      if (now - this.connectAt > 15_000) {
+      if (now - this.connectAt > 25_000) {
         const answered = Boolean(this.control?.peerConnection?.remoteDescription);
         const paths = describePaths(this.control);
         this.end();
