@@ -9,7 +9,7 @@
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230F4C5C'/%3E%3Cpath d='M6 6h9v9H6zM17 6h9v9h-9zM6 17h9v9H6z' fill='%23fff'/%3E%3Cpath d='M17 17h9v9h-9z' fill='%23F2A900'/%3E%3C/svg%3E">
 <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <main id="split">
@@ -34,6 +34,7 @@
         <button class="btn" id="copy-link">Copy link</button>
         <button class="btn quiet" id="cancel-send">Cancel</button>
       </div>
+      <p class="warn" id="send-blocked" role="alert" hidden>Someone used your code, but the network blocked the connection. If you share the same Wi-Fi, turn off any VPN, choose "Same Wi-Fi" below and allow a local path. Then ask them to try again.</p>
       <fieldset class="field">
         <legend>Where are they?</legend>
         <label class="choice"><input type="radio" name="where" id="where-far" checked> Different Wi-Fi, or not sure</label>
@@ -82,6 +83,11 @@
         <button class="btn" type="submit" id="find">Find files</button>
       </form>
       <p class="error" id="code-error" role="alert"></p>
+      <div id="blocked-help" hidden>
+        <p class="help" id="blocked-text"></p>
+        <div class="row"><button class="btn" type="button" id="local-retry">Allow a local path and try again</button></div>
+        <p class="note" id="blocked-details"></p>
+      </div>
     </div>
 
     <div class="view" data-view="wait" hidden>
@@ -123,6 +129,7 @@
     <div><dt>Speed</dt><dd class="speed">Starting</dd></div>
     <div><dt>Time left</dt><dd class="left">Working it out</dd></div>
     <div><dt>Route</dt><dd class="route">Connecting</dd></div>
+    <div><dt>Speed is limited by</dt><dd class="limit">Working it out</dd></div>
   </dl>
   <p class="status" role="status"></p>
   <button class="btn quiet stop">Stop transfer</button>
@@ -130,6 +137,6 @@
 
 <noscript><p class="noscript">Direct Drop needs JavaScript turned on.</p></noscript>
 <script src="vendor/peerjs.min.js"></script>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

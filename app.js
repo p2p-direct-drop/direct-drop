@@ -22,6 +22,7 @@ const CONFIG = {
   laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
   localTry: 8000,            // on "Same Wi-Fi", look this long for a local path before using the internet
   codeMinutes: 10,           // an unused code stops working after this long
+  blockedAfter: 12_000,      // someone found us but no connection opened for this long = blocked
   passwordTries: 5,          // wrong passwords allowed before the code stops working
   prefix: 'direct-drop-v2-', // keeps our codes apart from other apps on the same server
   signal: {},                // {} = PeerJS's free public server; or { host, port, path, secure } for your own
@@ -293,6 +294,30 @@ function inOrder(connection, handle, onError) {
   connection.on('data', (message) => { turn = turn.then(() => handle(message)).catch(onError); });
 }
 
+// Browsers hide a device's Wi-Fi address from pages, and many routers then can't match two devices up.
+// A page that may use the microphone is trusted with the address, so ask for that and switch it straight off.
+// It is enough if one of the two sides does this.
+async function allowLocalPath() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((track) => track.stop());
+    return true;
+  } catch { return false; }
+}
+
+// What each side offered as ways to reach it. Kinds only, never addresses, so it is safe to share.
+function describePaths(connection) {
+  const pc = connection?.peerConnection;
+  const kinds = (description) => {
+    const found = new Set();
+    for (const [, address, kind] of (description?.sdp ?? '').matchAll(/^a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\S+)/gm)) {
+      found.add(kind === 'host' ? (address.endsWith('.local') ? 'hidden local' : 'local') : { srflx: 'internet', relay: 'relay' }[kind] ?? kind);
+    }
+    return [...found].join(' + ') || 'none';
+  };
+  return `this side ${kinds(pc?.localDescription)}; other side ${kinds(pc?.remoteDescription)}; ${pc?.iceConnectionState ?? 'not started'}`;
+}
+
 /* ---------- sending ---------- */
 
 class Sender {
@@ -309,6 +334,8 @@ class Sender {
     this.admitted = false; // allowed in, and past the password if there is one
     this.password = '';
     this.near = false;     // "Same Wi-Fi": look for a path inside the network first
+    this.chosenNear = false; // stays true when no local path was found
+    this.waits = { read: 0, network: 0, save: 0 }; // where the time goes, in ms
     this.flying = new Map(); // pieces sent but not yet saved over there
     this.wrong = 0;        // counts across everyone who tries this code
     this.lanes = null;
@@ -317,6 +344,16 @@ class Sender {
     this.bell = makeBell();
     this.tick = this.tick.bind(this);
     everyHalfSecond.add(this.tick);
+    // Switching Wi-Fi or a VPN, or a phone putting the page to sleep, can cut us off from the introduction
+    // server without telling us. The code would then look fine but lead nowhere, so sign in again.
+    this.onNetwork = () => { if (this.expires && !this.over) this.peer.disconnect(); };
+    this.onVisible = () => {
+      if (document.visibilityState === 'hidden') this.hiddenAt = Date.now();
+      else if (Date.now() - (this.hiddenAt ?? Date.now()) > 5000) this.onNetwork();
+    };
+    navigator.connection?.addEventListener?.('change', this.onNetwork);
+    addEventListener('online', this.onNetwork);
+    document.addEventListener('visibilitychange', this.onVisible);
     this.register();
   }
 
@@ -342,6 +379,7 @@ class Sender {
   }
 
   greet(connection) {
+    setTimeout(() => { if (!connection.open && !this.over && !this.control) this.ui.blocked(); }, CONFIG.blockedAfter);
     inOrder(connection, (message) => this.hear(connection, message), () => this.refuse(connection, 'unsafe'));
     connection.on('close', () => {
       if (connection !== this.control || this.over) return;
@@ -361,7 +399,7 @@ class Sender {
     if (!this.admitted) return; // nothing below is open to someone who hasn't been allowed in
     if (message.t === 'start') this.start(message);
     else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
-    else if (message.t === 'saved') { this.landed(message.at); this.bell.ring(); }
+    else if (message.t === 'saved') { this.landed(message.at); this.unsaved = message.unsaved ?? 0; this.bell.ring(); }
     else if (message.t === 'missing') this.resend(message.gaps)
     else if (message.t === 'done') this.done();
     else if (message.t === 'stop') { this.finish(); this.ui.stopped('The other person stopped the transfer.'); }
@@ -524,7 +562,9 @@ class Sender {
     const blocks = readAhead(this.files, this.sent);
     try {
       for (;;) {
+        const asked = performance.now();
         const block = await blocks.next();
+        this.waits.read += performance.now() - asked;
         if (!block) return;
         for (let p = 0; p < block.data.byteLength; p += CONFIG.piece) {
           const length = Math.min(CONFIG.piece, block.data.byteLength - p);
@@ -533,7 +573,11 @@ class Sender {
           for (;;) {
             if (lanes.closed || this.over) return;
             if (!this.urgent && at + length - this.saved <= CONFIG.window && (channel = lanes.pick())) break;
+            const since = performance.now();
+            // A full window means the receiver is behind: on saving if pieces pile up there, else on lost ones.
+            const saving = at + length - this.saved > CONFIG.window && this.unsaved > CONFIG.window / 4;
             await this.bell.wait();
+            this.waits[saving ? 'save' : 'network'] += performance.now() - since;
           }
           try { channel.send(numbered(at, new Uint8Array(block.data, p, length))); } catch { lanes.lost(); return; }
           this.flying.set(at, { length, channel, sentAt: Date.now() });
@@ -566,7 +610,10 @@ class Sender {
       return;
     }
     this.beat = !this.beat;
-    if (this.beat) this.say({ t: 'beat' });
+    if (this.beat) {
+      this.judge();
+      this.say({ t: 'beat', limit: this.limit, near: this.chosenNear, detour: this.detour });
+    }
     if (this.control && Date.now() - this.heard > DEAD_AFTER) {
       const old = this.control;
       this.control = null;
@@ -581,6 +628,14 @@ class Sender {
     }
   }
 
+  // What the last few seconds were mostly spent waiting for.
+  judge() {
+    if (!this.started || this.paused) { this.limit = null; return; }
+    const [[name, most]] = Object.entries(this.waits).sort((a, b) => b[1] - a[1]);
+    this.limit = most > 200 ? name : 'device'; // hardly any waiting: this page is working as fast as it can
+    for (const key of Object.keys(this.waits)) this.waits[key] *= 0.7;
+  }
+
   done() { this.saved = this.total; this.flying.clear(); this.finish(); this.ui.finished(this.files); }
 
   stop() { this.say({ t: 'stop' }); this.over = true; setTimeout(() => this.finish(), 300); }
@@ -588,6 +643,9 @@ class Sender {
   finish() {
     this.over = true;
     everyHalfSecond.delete(this.tick);
+    navigator.connection?.removeEventListener?.('change', this.onNetwork);
+    removeEventListener('online', this.onNetwork);
+    document.removeEventListener('visibilitychange', this.onVisible);
     keepAwake.off();
     this.lanes?.close();
     this.bell.ring();
@@ -693,6 +751,7 @@ class Receiver {
     inOrder(connection, async (message) => {
       if (this.over || this.control !== connection || !message) return;
       this.heard = Date.now();
+      if (message.t === 'beat') Object.assign(this, { limit: message.limit, chosenNear: message.near, detour: message.detour });
       if (message.t === 'key') await this.reveal(connection, message);
       else if (message.t === 'check') await this.check(connection, message);
       else if (message.t === 'no') this.refused(message.why);
@@ -821,7 +880,7 @@ class Receiver {
   report() {
     if (this.saved - (this.reported ?? 0) < 4 * MB && this.saved < this.total) return;
     this.reported = this.saved;
-    this.say({ t: 'saved', at: this.saved });
+    this.say({ t: 'saved', at: this.saved, unsaved: this.next - this.saved });
   }
 
   say(message) { if (this.control?.open) this.control.send(message); }
@@ -841,11 +900,15 @@ class Receiver {
     const now = Date.now();
     this.saver?.keepAlive();
     this.beat = !this.beat;
-    if (this.beat) { this.say({ t: 'beat' }); if (this.saver && this.saved > this.reported) { this.reported = this.saved; this.say({ t: 'saved', at: this.saved }); } }
+    if (this.beat) { this.say({ t: 'beat' }); if (this.saver && this.saved > this.reported) { this.reported = this.saved; this.say({ t: 'saved', at: this.saved, unsaved: this.next - this.saved }); } }
 
     if (!this.checked) { // first connection
-      if (now - this.connectAt > 25_000) {
-        this.giveUp('Found no way through to the sender. One of the two networks may block direct connections. Try a different Wi-Fi or a phone hotspot.');
+      if (now - this.connectAt > 15_000) {
+        const answered = Boolean(this.control?.peerConnection?.remoteDescription);
+        const paths = describePaths(this.control);
+        this.end();
+        if (answered) this.ui.blocked(paths);
+        else this.ui.notFound('The sender\'s page isn\'t answering. Ask them to keep it open on their screen, or to send again for a new code.');
       }
       return;
     }
@@ -1058,6 +1121,13 @@ function showEnd(side, title, text, button) {
 
 let stopDrawing = null;
 
+const LIMITS = {
+  network: 'The network',
+  read: 'Reading the file on the sending device',
+  save: 'Saving on the receiving device',
+  device: 'The sending device\'s processor',
+};
+
 function showMoving(side, transfer) {
   const view = $('[data-view="moving"]', views[side]);
   view.replaceChildren($('#moving-template').content.cloneNode(true));
@@ -1102,13 +1172,17 @@ function showMoving(side, transfer) {
       part('speed').textContent = 'Paused';
       part('left').textContent = 'Paused';
       part('route').textContent = 'Reconnecting';
+      part('limit').textContent = 'Paused';
       part('status').textContent = `Connection dropped. It will carry on from ${formatSize(ahead > done && !sending ? ahead : done)} when both sides are back online. Keep this tab open. If the other person closed their page, stop and send again.`;
     } else {
       part('speed').textContent = speed ? `${formatSize(speed)}/s` : 'Starting';
       part('left').textContent = speed ? formatTime((total - done) / speed) : 'Working it out';
+      part('limit').textContent = LIMITS[transfer.limit] ?? 'Working it out';
       let tip = '';
-      if (transfer.detour) tip = ' No path inside the Wi-Fi was found, so this is going over the internet.';
-      else if (route?.kind === 'internet' && route.delay < 20 && !transfer.near) tip = ' On the same Wi-Fi? Next time the sender can choose "Same Wi-Fi", which is often faster.';
+      if (transfer.chosenNear && route?.delay > 60) tip = ' These devices are not on a direct path, even though "Same Wi-Fi" is chosen. If either one uses a VPN or mobile data, turn it off and send again.';
+      else if (transfer.detour) tip = ' No path inside the Wi-Fi was found, so this is going over the internet.';
+      else if (route?.kind === 'internet' && route.delay < 20 && !transfer.chosenNear) tip = ' On the same Wi-Fi? Next time the sender can choose "Same Wi-Fi", which is often faster.';
+      else if (route?.delay > 150) tip = ' The connection takes a long way round. If either side uses a VPN, turning it off usually helps.';
       part('status').textContent = `Keep this tab open until it finishes.${tip}`;
       if (now - routeAskedAt > 3000 || !route) {
         routeAskedAt = now;
@@ -1160,6 +1234,7 @@ function startSending(fileList) {
   if (!files.length || active) return;
   $('#send-error').textContent = '';
   $('#send-password').value = '';
+  $('#send-blocked').hidden = true;
   $('#where-far').checked = true;
   $('#local-help').hidden = true;
   $('#code').textContent = '\u2007\u2007\u2007\u2007\u2007\u2007';
@@ -1191,7 +1266,12 @@ function startSending(fileList) {
       everyHalfSecond.add(draw);
       draw();
     },
+    blocked() {
+      $('#send-blocked').hidden = false;
+      $('#where-same').scrollIntoView({ block: 'center' });
+    },
     asking(name, check, locked) {
+      $('#send-blocked').hidden = true;
       everyHalfSecond.delete(expiryTimer);
       $('#ask-title').textContent = `${name} wants your files`;
       $('#ask-text').textContent = 'Anyone can type any name, so call or message them and ask for the check number on their screen. Allow them only if it matches this one.';
@@ -1228,20 +1308,15 @@ for (const choice of document.querySelectorAll('[name="where"]')) {
   choice.addEventListener('change', () => {
     const near = $('#where-same').checked;
     $('#local-help').hidden = !near;
-    if (active instanceof Sender) active.near = near;
+    if (active instanceof Sender) { active.near = near; active.chosenNear = near; }
   });
 }
 
-// Browsers hide a device's Wi-Fi address from pages, and many routers then can't match the two devices up.
-// A page that may use the microphone is trusted with the address, so ask for that and switch it straight off.
 $('#local-allow').addEventListener('click', async () => {
   const button = $('#local-allow');
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    stream.getTracks().forEach((track) => track.stop());
-    button.textContent = 'Local path allowed';
-    button.disabled = true;
-  } catch { button.textContent = 'Not allowed. Trying without it'; }
+  const allowed = await allowLocalPath();
+  button.textContent = allowed ? 'Local path allowed' : 'Not allowed. Trying without it';
+  button.disabled = allowed;
 });
 $('#allow').addEventListener('click', () => active?.allow());
 $('#decline').addEventListener('click', () => active?.decline());
@@ -1278,9 +1353,13 @@ codeInput.addEventListener('input', () => {
   $('#code-error').textContent = '';
 });
 
+let blockedCode = null;  // the last code that found a sender but got no connection
+let microphone = null;   // what the person answered here, if asked
+
 function startReceiving(code, name) {
   if (active) return;
   $('#code-error').textContent = '';
+  $('#blocked-help').hidden = true;
   $('#find').disabled = true;
   $('#find').textContent = 'Looking';
   const reset = () => { $('#find').disabled = false; $('#find').textContent = 'Find files'; };
@@ -1319,6 +1398,30 @@ function startReceiving(code, name) {
       warning.textContent = 'This browser window can\'t save straight to disk, so a file this big may fail. Private windows often cause this. Try a normal window in Chrome, Edge, Brave or Firefox.';
     },
     notFound(reason) { reset(); active = null; show('receive', 'idle'); $('#code-error').textContent = reason; codeInput.focus(); },
+    blocked(paths) {
+      reset();
+      active = null;
+      show('receive', 'idle');
+      const again = blockedCode === code;
+      blockedCode = code;
+      $('#code-error').textContent = 'You found the sender, but the network blocked the connection.';
+      $('#blocked-text').textContent = again
+        ? 'Still blocked. Some Wi-Fi networks, guest ones above all, keep devices apart. Turn on the phone\'s hotspot, connect the other device to it, and send again.'
+        : 'On the same Wi-Fi? Turn off any VPN on both devices, then press the button and allow the microphone. Browsers only reveal a device\'s Wi-Fi address to pages with that permission. Nothing is recorded.';
+      // No local address at all, not even a hidden one: a browser setting is holding it back.
+      if (!paths.split(';')[0].includes('local')) {
+        $('#blocked-text').textContent += ' In Brave, also open Settings, search for "WebRTC", and set the IP handling policy to "Default" on both devices.';
+      }
+      $('#blocked-details').textContent = `Details: ${paths}${microphone === null ? '' : `; microphone ${microphone ? 'allowed' : 'not allowed'}`}.`;
+      $('#blocked-help').hidden = false;
+      $('#local-retry').onclick = async () => {
+        $('#local-retry').disabled = true;
+        microphone = await allowLocalPath();
+        $('#local-retry').disabled = false;
+        startReceiving(code, name);
+      };
+      $('#local-retry').focus();
+    },
     moving(r) { showMoving('receive', r); },
     finished(list) { active = null; codeInput.value = ''; showEnd('receive', 'Downloaded', `${describe(list)}, ${formatSize(sum(list))}, is in your downloads folder.`, 'Receive more files'); },
     stopped(text) { active = null; showEnd('receive', 'Transfer stopped', text, 'Receive files'); },
