@@ -210,7 +210,7 @@ h2:focus { outline: none; }
 .map { display: block; width: 100%; height: clamp(9rem, 26vh, 15rem); margin-top: 2rem; }
 .figures { margin-top: 1.25rem; color: var(--soft); font-variant-numeric: tabular-nums; }
 .percent { font-size: 2.25rem; line-height: 1; color: var(--fg); margin-right: 0.5rem; }
-.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; margin-top: 1.5rem; }
+.stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1rem; margin-top: 1.5rem; }
 .stats dt { color: var(--soft); font-size: 0.9375rem; }
 .stats dd { font-weight: 600; font-variant-numeric: tabular-nums; }
 .status { margin-top: 1.5rem; padding-left: 0.875rem; border-left: 4px solid var(--amber); }

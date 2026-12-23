@@ -14,7 +14,9 @@ A code works for one person and runs out after 10 minutes if nobody uses it.
 
 ### Same Wi-Fi or different Wi-Fi
 
-The sender picks one under the code. "Same Wi-Fi" looks for a path inside the network first, and uses the internet if there is none. Browsers hide a device's Wi-Fi address unless the page may use the microphone, so the page offers to ask for that permission. The microphone is switched off again at once and nothing is recorded.
+The sender picks one under the code. "Same Wi-Fi" looks for a path inside the network first, and uses the internet if there is none. Browsers hide a device's Wi-Fi address unless the page may use the microphone, so the page offers to ask for that permission. The microphone is switched off again at once and nothing is recorded. If a connection is blocked, the receiver is offered the same thing.
+
+During a transfer the page shows what limits the speed: the network, reading the file, or saving it.
 
 ## Who is on the other side
 
@@ -33,6 +35,8 @@ The sender picks one under the code. "Same Wi-Fi" looks for a path inside the ne
 
 - Speed is capped by the slowest link, usually the sender's upload speed.
 - Some office and college networks block direct connections. Those transfers use a relay, which is slower, or may not connect at all.
+- On the same Wi-Fi, a VPN on either device sends everything on a long detour or blocks the connection. Turn it off first.
+- Guest Wi-Fi often keeps devices apart. A phone hotspot gets around that.
 - Closing either tab ends the transfer. It can't be picked up again afterwards.
 - Private windows may not allow saving straight to disk, so large files can fail there.
 - Folders have to be zipped first.
