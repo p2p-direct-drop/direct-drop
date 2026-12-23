@@ -28,13 +28,14 @@ During a transfer the page shows what limits the speed: the network, reading the
 ## How it works
 
 - A [PeerJS](https://peerjs.com) server introduces the two browsers. The files do not go through it.
+- If the two devices can't reach each other directly, a relay server passes the encrypted data along without storing it.
 - The files travel over 48 parallel WebRTC connections, which are always encrypted. A lost packet slows a single connection down, most of all over long distances, so many of them keep the total speed up. A piece that gets stuck is sent again on another one.
 - The sender reads the file from disk a few MB at a time, and the receiver writes it to disk as it arrives (through the service worker in `sw.js`). Neither side holds the whole file in memory.
 
 ## Limits
 
 - Speed is capped by the slowest link, usually the sender's upload speed.
-- Some office and college networks block direct connections. Those transfers use a relay, which is slower, or may not connect at all.
+- Some office and college networks block direct connections. Those transfers go through a relay server, which can be slower. The files stay encrypted on the way through, and the relay has a monthly limit.
 - On the same Wi-Fi, a VPN on either device sends everything on a long detour or blocks the connection. Turn it off first.
 - Guest Wi-Fi often keeps devices apart. A phone hotspot gets around that.
 - Closing either tab ends the transfer. It can't be picked up again afterwards.
@@ -52,7 +53,7 @@ Then open <http://localhost:8080>. On any other address the page needs HTTPS.
 
 ## Settings
 
-The `CONFIG` block at the top of `app.js` sets the number of parallel connections, how long a code lasts, and which PeerJS and relay servers to use. By default it uses PeerJS's free public servers, which come with no uptime promise.
+The `CONFIG` block at the top of `app.js` sets the number of parallel connections, how long a code lasts, and which PeerJS and relay servers to use. It uses PeerJS's free public server for introductions, which comes with no uptime promise. The relay's username and password are visible to anyone who reads the code, so they should belong to an account used for nothing else.
 
 ## Included software
 
