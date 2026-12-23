@@ -16,6 +16,7 @@ const CONFIG = {
   // people are. Many lanes keep the total up.
   // window = how far the sender may run ahead of what the receiver has saved.
   lanes: 48,
+  relayLanes: 6,             // how many of them may fall back to a relay server
   window: 128 * MB,
   piece: 32 * KB,            // size of one numbered piece
   laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
@@ -95,9 +96,12 @@ document.addEventListener('visibilitychange', () => {
 /* ---------- connections ---------- */
 
 // With no servers to ask, a connection can only use addresses inside the same network.
-const rtcConfig = (localOnly) => ({
-  iceServers: localOnly ? [] : CONFIG.iceServers ?? peerjs.util.defaultConfig.iceServers,
-});
+// Only the first few lanes may use a relay: it is a shared server, and more lanes don't make it faster.
+function rtcConfig({ localOnly = false, relay = true } = {}) {
+  const servers = CONFIG.iceServers ?? peerjs.util.defaultConfig.iceServers;
+  if (localOnly) return { iceServers: [] };
+  return { iceServers: relay ? servers : servers.filter(({ urls }) => ![urls].flat().some((url) => /^turns?:/.test(url))) };
+}
 
 const newPeer = (id) => {
   const options = { ...CONFIG.signal, config: rtcConfig(), debug: 0 };
@@ -124,7 +128,7 @@ class Lanes {
   }
 
   make(i) {
-    const pc = new RTCPeerConnection(rtcConfig(this.localOnly));
+    const pc = new RTCPeerConnection(rtcConfig({ localOnly: this.localOnly, relay: i < CONFIG.relayLanes }));
     const lane = { i, pc, channel: null, early: [] };
     pc.onicecandidate = ({ candidate }) => {
       if (candidate) this.say({ t: 'ice', e: this.epoch, i, c: candidate.toJSON() });
