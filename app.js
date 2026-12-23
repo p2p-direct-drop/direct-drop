@@ -2,20 +2,28 @@
 
 /* Direct Drop
    1. The sender's page registers a 6-digit code with a PeerJS server, which only introduces the two browsers.
-   2. A small "control" connection carries messages such as "start from byte X" and "saved up to byte Y".
-   3. Several "lanes" (separate WebRTC connections) carry the file in numbered pieces, straight between browsers.
-   4. The receiver puts pieces in order and streams them to disk through the service worker (sw.js). */
+   2. The receiver asks to join. Both pages show the same check number, and nothing about the files is sent
+      until the sender presses Allow (and the password matches, if there is one).
+   3. A small "control" connection carries messages such as "start from byte X" and "saved up to byte Y".
+   4. Several "lanes" (separate WebRTC connections) carry the file in numbered pieces, straight between browsers.
+   5. The receiver puts pieces in order and streams them to disk through the service worker (sw.js). */
 
 const KB = 1024;
 const MB = 1024 * KB;
 
 const CONFIG = {
-  lanes: 6,                  // parallel connections; more than about 8 rarely helps
-  piece: 128 * KB,           // size of one numbered piece
-  window: 64 * MB,           // how far the sender may run ahead of what the receiver has saved
-  laneBuffer: 2 * MB,        // how much may queue inside each lane
+  // Every lane slows down by itself when a packet is lost, and recovers more slowly the farther apart the two
+  // people are. Many lanes keep the total up.
+  // window = how far the sender may run ahead of what the receiver has saved.
+  lanes: 48,
+  relayLanes: 6,             // how many of them may fall back to a relay server
+  window: 128 * MB,
+  piece: 32 * KB,            // size of one numbered piece
+  laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
+  localTry: 8000,            // on "Same Wi-Fi", look this long for a local path before using the internet
   codeMinutes: 10,           // an unused code stops working after this long
-  prefix: 'direct-drop-v1-', // keeps our codes apart from other apps on the same server
+  passwordTries: 5,          // wrong passwords allowed before the code stops working
+  prefix: 'direct-drop-v2-', // keeps our codes apart from other apps on the same server
   signal: {},                // {} = PeerJS's free public server; or { host, port, path, secure } for your own
   iceServers: null,          // null = PeerJS defaults; or a list with your own STUN/TURN relay
 };
@@ -87,9 +95,13 @@ document.addEventListener('visibilitychange', () => {
 
 /* ---------- connections ---------- */
 
-const rtcConfig = () => (CONFIG.iceServers
-  ? { iceServers: CONFIG.iceServers }
-  : { iceServers: peerjs.util.defaultConfig.iceServers });
+// With no servers to ask, a connection can only use addresses inside the same network.
+// Only the first few lanes may use a relay: it is a shared server, and more lanes don't make it faster.
+function rtcConfig({ localOnly = false, relay = true } = {}) {
+  const servers = CONFIG.iceServers ?? peerjs.util.defaultConfig.iceServers;
+  if (localOnly) return { iceServers: [] };
+  return { iceServers: relay ? servers : servers.filter(({ urls }) => ![urls].flat().some((url) => /^turns?:/.test(url))) };
+}
 
 const newPeer = (id) => {
   const options = { ...CONFIG.signal, config: rtcConfig(), debug: 0 };
@@ -98,8 +110,8 @@ const newPeer = (id) => {
 
 // A set of parallel WebRTC connections. The sender offers, the receiver answers.
 class Lanes {
-  constructor({ epoch, say, onOpen, onData, onRoom, onLost }) {
-    Object.assign(this, { epoch, say, onOpen, onData, onRoom, onLost });
+  constructor({ epoch, localOnly, say, onOpen, onData, onRoom, onLost }) {
+    Object.assign(this, { epoch, localOnly, say, onOpen, onData, onRoom, onLost });
     this.lanes = [];
     this.closed = false;
   }
@@ -110,18 +122,18 @@ class Lanes {
       this.wire(lane, lane.pc.createDataChannel('lane', { ordered: false }));
       lane.pc.createOffer()
         .then((d) => lane.pc.setLocalDescription(d))
-        .then(() => this.say({ t: 'sdp', e: this.epoch, i, d: lane.pc.localDescription.toJSON() }))
-        .catch(() => this.lost());
+        .then(() => this.say({ t: 'sdp', e: this.epoch, i, local: this.localOnly, d: lane.pc.localDescription.toJSON() }))
+        .catch(() => this.drop(lane));
     }
   }
 
   make(i) {
-    const pc = new RTCPeerConnection(rtcConfig());
+    const pc = new RTCPeerConnection(rtcConfig({ localOnly: this.localOnly, relay: i < CONFIG.relayLanes }));
     const lane = { i, pc, channel: null, early: [] };
     pc.onicecandidate = ({ candidate }) => {
       if (candidate) this.say({ t: 'ice', e: this.epoch, i, c: candidate.toJSON() });
     };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.lost(); };
+    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.drop(lane); };
     pc.ondatachannel = ({ channel }) => this.wire(lane, channel);
     this.lanes[i] = lane;
     return lane;
@@ -131,15 +143,17 @@ class Lanes {
     lane.channel = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = CONFIG.laneBuffer / 2;
-    channel.onopen = () => { if (!this.closed) this.onOpen?.(lane); };
+    channel.onopen = () => { if (!this.closed) { this.opened = true; this.onOpen?.(lane); } };
     channel.onmessage = ({ data }) => { if (!this.closed) this.onData?.(data); };
     channel.onbufferedamountlow = () => this.onRoom?.();
-    channel.onclose = () => this.lost();
+    channel.onclose = () => this.drop(lane);
   }
 
   async hear(message) {
     if (this.closed || message.e !== this.epoch) return;
+    if (message.local) this.localOnly = true;
     let lane = this.lanes[message.i];
+    if (lane?.gone) return;
     try {
       if (message.t === 'sdp') {
         if (!lane) lane = this.make(message.i);
@@ -154,7 +168,7 @@ class Lanes {
         if (lane.pc.remoteDescription) await lane.pc.addIceCandidate(message.c);
         else lane.early.push(message.c);
       }
-    } catch { if (!this.closed) this.lost(); }
+    } catch { if (!this.closed && lane) this.drop(lane); }
   }
 
   // The open lane with the shortest queue, or null when all are full.
@@ -167,6 +181,12 @@ class Lanes {
     return best;
   }
 
+  // Any other lane with room. Random, so asking again never keeps landing on one that is stuck.
+  pickOther(except) {
+    const free = this.lanes.filter(({ channel }) => channel !== except && channel?.readyState === 'open' && channel.bufferedAmount < CONFIG.laneBuffer);
+    return free[Math.floor(Math.random() * free.length)]?.channel ?? null;
+  }
+
   async route() {
     for (const { pc, channel } of this.lanes) {
       if (channel?.readyState !== 'open') continue;
@@ -176,10 +196,22 @@ class Lanes {
       if (!pair) stats.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
       if (!pair) return null;
       const kinds = [stats.get(pair.localCandidateId)?.candidateType, stats.get(pair.remoteCandidateId)?.candidateType];
-      if (kinds.includes('relay')) return 'Relay (slower)';
-      return kinds.every((k) => k === 'host') ? 'Direct, same network' : 'Direct';
+      const delay = Math.round((pair.currentRoundTripTime ?? 0) * 1000);
+      if (kinds.includes('relay')) return { kind: 'relay', delay, text: `Relay, slower (${delay} ms)` };
+      if (kinds.includes('srflx')) return { kind: 'internet', delay, text: `Direct, over the internet (${delay} ms)` };
+      if (kinds.every((k) => k === 'host')) return { kind: 'local', delay, text: `Direct, same network (${delay} ms)` };
+      return { kind: 'direct', delay, text: `Direct (${delay} ms)` };
     }
     return null;
+  }
+
+  // One lane can go without the rest: whatever it was carrying is sent again on another one.
+  drop(lane) {
+    if (this.closed || lane.gone) return;
+    lane.gone = true;
+    if (lane.channel) lane.channel.onclose = null;
+    lane.pc.close();
+    if (this.lanes.every((l) => !l || l.gone)) this.lost();
   }
 
   lost() {
@@ -198,6 +230,69 @@ class Lanes {
   }
 }
 
+/* ---------- knowing who is on the other side ---------- */
+
+// The introduction server is run by someone else, so the pages don't take its word for who they reached.
+// - Each side makes a one-time key. The receiver commits to its key before seeing the sender's, so nobody in the
+//   middle can search for keys that give a matching check number. They get one blind guess in 10,000.
+// - The shared key then signs the certificates of each connection, first and later ones alike. A connection that
+//   ends at anyone else has other certificates, so the signature fails and the page refuses it.
+// The lanes are set up over the control connection, so they are covered too.
+
+const utf8 = new TextEncoder();
+const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) ?? [], (pair) => parseInt(pair, 16));
+const randomHex = (length) => toHex(crypto.getRandomValues(new Uint8Array(length)));
+const hash = async (text) => toHex(await crypto.subtle.digest('SHA-256', utf8.encode(text)));
+
+async function makeKeys() {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  return { secret: pair.privateKey, key: toHex(await crypto.subtle.exportKey('raw', pair.publicKey)), nonce: randomHex(16) };
+}
+
+const commitment = ({ key, nonce }) => hash(`commit|${key}|${nonce}`);
+
+const hmacKey = (bytes) => crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+const sign = async (key, text) => toHex(await crypto.subtle.sign('HMAC', key, utf8.encode(text)));
+const isSigned = (key, text, signature) => crypto.subtle.verify('HMAC', key, fromHex(signature), utf8.encode(text));
+
+// Both sides call this with the same public values and get the same id, check number and signing key.
+async function makeSession(secret, theirKey, sender, receiver, name) {
+  const id = await hash(JSON.stringify(['session', sender.key, sender.nonce, receiver.key, receiver.nonce, name]));
+  const theirs = await crypto.subtle.importKey('raw', fromHex(theirKey), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const shared = await crypto.subtle.importKey('raw', await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, secret, 256), 'HKDF', false, ['deriveBits']);
+  const derive = (use, bits) => crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: fromHex(id), info: utf8.encode(use) }, shared, bits);
+  const number = new DataView(await derive('check number', 32)).getUint32(0) % 10_000;
+  return { id, check: String(number).padStart(4, '0'), key: await hmacKey(await derive('signing', 256)) };
+}
+
+// The certificates this connection really uses, sender's first.
+function certificates(connection, sending) {
+  const read = (description) => {
+    const found = new Set([...description.sdp.matchAll(/^a=fingerprint:(\S+ \S+)/gm)].map((m) => m[1].toLowerCase()));
+    if (found.size !== 1) throw new Error('Unclear certificate');
+    return [...found][0];
+  };
+  const mine = read(connection.peerConnection.localDescription);
+  const theirs = read(connection.peerConnection.remoteDescription);
+  return sending ? `${mine}|${theirs}` : `${theirs}|${mine}`;
+}
+
+const signConnection = (session, connection, role) => sign(session.key, `${role}|${certificates(connection, role === 'sender')}`);
+const isConnectionSigned = (session, connection, role, signature) => isSigned(session.key, `${role}|${certificates(connection, role !== 'sender')}`, signature);
+
+// Slow on purpose, so passwords can't be tried quickly.
+async function passwordKey(password, session) {
+  const base = await crypto.subtle.importKey('raw', utf8.encode(password.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
+  return hmacKey(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: fromHex(session.id), iterations: 600_000 }, base, 256));
+}
+
+// Handles one connection's messages strictly in order, even when a step has to wait for a calculation.
+function inOrder(connection, handle, onError) {
+  let turn = Promise.resolve();
+  connection.on('data', (message) => { turn = turn.then(() => handle(message)).catch(onError); });
+}
+
 /* ---------- sending ---------- */
 
 class Sender {
@@ -207,8 +302,15 @@ class Sender {
     this.total = sum(files);
     this.sent = 0;
     this.saved = 0;
-    this.token = null;     // given to the first receiver, so only they can reconnect
-    this.control = null;
+    this.control = null;   // the connection of the person asking, or already allowed
+    this.keys = null;
+    this.guest = null;     // what they said about themselves: name and commitment
+    this.session = null;   // set once the connection is proven to be theirs
+    this.admitted = false; // allowed in, and past the password if there is one
+    this.password = '';
+    this.near = false;     // "Same Wi-Fi": look for a path inside the network first
+    this.flying = new Map(); // pieces sent but not yet saved over there
+    this.wrong = 0;        // counts across everyone who tries this code
     this.lanes = null;
     this.started = false;
     this.over = false;
@@ -240,40 +342,121 @@ class Sender {
   }
 
   greet(connection) {
-    connection.on('data', (message) => {
-      if (this.over || !message) return;
-      if (message.t === 'hello') { this.hello(connection, message); return; }
-      if (connection !== this.control) return;
-      this.heard = Date.now();
-      if (message.t === 'start') this.start(message);
-      else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
-      else if (message.t === 'saved') { this.saved = Math.max(this.saved, message.at); this.bell.ring(); }
-      else if (message.t === 'done') this.done();
-      else if (message.t === 'stop') { this.finish(); this.ui.stopped('The other person stopped the transfer.'); }
-    });
+    inOrder(connection, (message) => this.hear(connection, message), () => this.refuse(connection, 'unsafe'));
     connection.on('close', () => {
       if (connection !== this.control || this.over) return;
       if (this.started) this.pause();
-      else { this.control = null; this.token = null; this.ui.waiting(); } // left before downloading: the code works again
+      else this.free(); // left before downloading: the code works again
     });
   }
 
-  hello(connection, message) {
-    const returning = this.token && message.token === this.token;
-    if (this.token && !returning) {
-      connection.send({ t: 'no', why: 'used' });
-      setTimeout(() => connection.close(), 1000);
-      return;
-    }
-    if (returning && this.control !== connection) { const old = this.control; this.control = null; old?.close(); }
+  async hear(connection, message) {
+    if (this.over || !message) return;
+    if (message.t === 'hello') { await this.meet(connection, message); return; }
+    if (message.t === 'again') { await this.meetAgain(connection, message); return; }
+    if (connection !== this.control) return;
+    this.heard = Date.now();
+    if (message.t === 'reveal') await this.verify(connection, message);
+    else if (message.t === 'password') await this.tryPassword(connection, message);
+    if (!this.admitted) return; // nothing below is open to someone who hasn't been allowed in
+    if (message.t === 'start') this.start(message);
+    else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
+    else if (message.t === 'saved') { this.landed(message.at); this.bell.ring(); }
+    else if (message.t === 'missing') this.resend(message.gaps)
+    else if (message.t === 'done') this.done();
+    else if (message.t === 'stop') { this.finish(); this.ui.stopped('The other person stopped the transfer.'); }
+  }
+
+  // Someone typed the code. They learn nothing yet except that it exists.
+  async meet(connection, { name, commit }) {
+    if (this.control || this.started) { this.refuse(connection, 'used'); return; }
     this.control = connection;
     this.heard = Date.now();
-    this.token ??= crypto.randomUUID();
+    this.metAt = Date.now();
+    this.guest = { name: cleanPerson(name), commit };
+    const keys = await makeKeys();
+    if (this.control !== connection) return;
+    this.keys = keys;
+    connection.send({ t: 'key', key: keys.key, nonce: keys.nonce });
+  }
+
+  async verify(connection, { key, nonce, proof }) {
+    if (this.session || !this.keys) return;
+    const theirs = { key, nonce };
+    if (await commitment(theirs) !== this.guest.commit) throw new Error('Changed key');
+    const session = await makeSession(this.keys.secret, key, this.keys, theirs, this.guest.name);
+    if (!await isConnectionSigned(session, connection, 'receiver', proof)) throw new Error('Someone in between');
+    const mine = await signConnection(session, connection, 'sender');
+    if (this.control !== connection || this.over) return;
+    this.session = session;
+    connection.send({ t: 'check', name: this.guest.name, proof: mine });
+    this.ui.asking(this.guest.name, session.check, Boolean(this.password));
+  }
+
+  async allow() {
+    const { session, control } = this;
+    if (!session || this.allowed || this.over) return;
+    this.allowed = true;
+    if (!this.password) { this.admit(); return; }
+    this.ui.passwordWait(this.guest.name);
+    const key = await passwordKey(this.password, session);
+    if (this.control !== control || this.session !== session) return;
+    this.lock = key;
+    this.say({ t: 'locked' });
+  }
+
+  decline() { this.refuse(this.control, 'declined'); }
+
+  async tryPassword(connection, { proof }) {
+    if (!this.lock || this.admitted) return;
+    const { lock, session } = this;
+    if (await isSigned(lock, `receiver|${session.id}`, proof)) {
+      const mine = await sign(lock, `sender|${session.id}`);
+      if (this.control === connection) this.admit(mine);
+      return;
+    }
+    this.wrong += 1;
+    const left = CONFIG.passwordTries - this.wrong;
+    if (left > 0) { connection.send({ t: 'wrong', left }); return; }
+    connection.send({ t: 'no', why: 'password' });
+    this.finish();
+    this.ui.failed(`The wrong password was typed ${CONFIG.passwordTries} times, so this code no longer works. No files were sent.`);
+  }
+
+  admit(proof) {
+    this.admitted = true;
     const list = this.files.map((f) => ({ name: f.name, size: f.size }));
     // Long file lists are split up, because one control message has a size limit.
-    for (let i = 0; i < list.length; i += 25) connection.send({ t: 'files', part: list.slice(i, i + 25) });
-    connection.send({ t: 'welcome', token: this.token, count: list.length });
-    if (!this.started) this.ui.joined();
+    for (let i = 0; i < list.length; i += 25) this.say({ t: 'files', part: list.slice(i, i + 25) });
+    this.say({ t: 'welcome', count: list.length, proof });
+    this.ui.joined(this.guest.name);
+  }
+
+  // The same person after a dropped connection. The signature proves it, so they aren't asked again.
+  async meetAgain(connection, { proof }) {
+    if (!this.started) { this.refuse(connection, 'used'); return; }
+    if (!await isConnectionSigned(this.session, connection, 'receiver', proof)) { this.refuse(connection, 'used'); return; }
+    const mine = await signConnection(this.session, connection, 'sender');
+    if (this.over) return;
+    const old = this.control;
+    this.control = connection;
+    this.heard = Date.now();
+    if (old && old !== connection) old.close();
+    connection.send({ t: 'welcome', proof: mine });
+  }
+
+  refuse(connection, why) {
+    if (!connection || this.over) return;
+    try { connection.send({ t: 'no', why }); } catch { /* already gone */ }
+    setTimeout(() => connection.close(), 1000);
+    if (connection !== this.control) return;
+    if (this.started) this.pause(); else this.free();
+  }
+
+  // Forget whoever was asking, so the code works for the next person.
+  free() {
+    Object.assign(this, { control: null, keys: null, guest: null, session: null, lock: null, allowed: false, admitted: false });
+    this.ui.waiting();
   }
 
   start({ from, e }) {
@@ -282,16 +465,58 @@ class Sender {
     this.sent = from;
     this.saved = from;
     this.paused = false;
-    this.progressAt = Date.now();
+    this.flying.clear();
+    const { near } = this;
     const lanes = new Lanes({
       epoch: e,
+      localOnly: near,
       say: (m) => this.say(m),
       onOpen: () => { if (!lanes.pumping) { lanes.pumping = true; this.pump(lanes); } this.bell.ring(); },
       onRoom: () => this.bell.ring(),
-      onLost: () => { this.say({ t: 'lanes-lost', e }); this.pause(); },
+      onLost: () => {
+        if (near && !lanes.opened) { this.near = false; this.detour = true; }
+        this.say({ t: 'lanes-lost', e });
+        this.pause();
+      },
     });
     this.lanes = lanes;
     lanes.offer(CONFIG.lanes);
+    if (near) setTimeout(() => { if (!lanes.opened) lanes.lost(); }, CONFIG.localTry);
+  }
+
+  landed(at) {
+    this.saved = Math.max(this.saved, at);
+    for (const [start, { length }] of this.flying) { // oldest first
+      if (start + length > this.saved) break;
+      this.flying.delete(start);
+    }
+  }
+
+  // The receiver has been waiting for these ranges, so send them again on other lanes, ahead of anything new.
+  async resend(gaps) {
+    const { lanes } = this;
+    if (!Array.isArray(gaps) || this.urgent) return;
+    const now = Date.now();
+    const late = [...this.flying].filter(([at, piece]) => now - piece.sentAt > 1500 && gaps.some(([from, to]) => at >= from && at < to));
+    this.urgent = true;
+    try {
+      for (const [at, piece] of late.slice(0, 64)) {
+        const data = await readPiece(this.files, at, piece.length);
+        let channel;
+        while (!(channel = lanes.pickOther(piece.channel))) {
+          if (lanes.closed || this.over) return;
+          await this.bell.wait();
+        }
+        if (lanes.closed || this.over) return;
+        if (!this.flying.has(at)) continue; // it arrived after all
+        channel.send(numbered(at, data));
+        piece.channel = channel;
+        piece.sentAt = Date.now();
+      }
+    } catch { /* pump() reports unreadable files, and lanes report their own trouble */ } finally {
+      this.urgent = false;
+      this.bell.ring();
+    }
   }
 
   // Reads the files a few blocks ahead, cuts them into numbered pieces and keeps every lane fed.
@@ -307,13 +532,11 @@ class Sender {
           let channel = null;
           for (;;) {
             if (lanes.closed || this.over) return;
-            if (at + length - this.saved <= CONFIG.window && (channel = lanes.pick())) break;
+            if (!this.urgent && at + length - this.saved <= CONFIG.window && (channel = lanes.pick())) break;
             await this.bell.wait();
           }
-          const piece = new Uint8Array(HEADER + length);
-          new DataView(piece.buffer).setFloat64(0, at);
-          piece.set(new Uint8Array(block.data, p, length), HEADER);
-          try { channel.send(piece); } catch { lanes.lost(); return; }
+          try { channel.send(numbered(at, new Uint8Array(block.data, p, length))); } catch { lanes.lost(); return; }
+          this.flying.set(at, { length, channel, sentAt: Date.now() });
           this.sent = at + length;
         }
       }
@@ -337,7 +560,7 @@ class Sender {
 
   tick() {
     if (this.over) return;
-    if (this.expires && !this.token && Date.now() > this.expires) {
+    if (this.expires && !this.control && !this.started && Date.now() > this.expires) {
       this.finish();
       this.ui.failed('The code ran out because nobody used it. Choose the files again to get a new one.');
       return;
@@ -348,8 +571,9 @@ class Sender {
       const old = this.control;
       this.control = null;
       old.close();
-      if (this.started) this.pause(); else { this.token = null; this.ui.waiting(); }
+      if (this.started) this.pause(); else this.free();
     }
+    if (this.control && !this.session && Date.now() - this.metAt > DEAD_AFTER) this.refuse(this.control, 'unsafe');
     // The introduction server also has to be reachable, so the receiver can find us again.
     if (this.peer.disconnected && !this.peer.destroyed && Date.now() - (this.triedAt ?? 0) > 3000) {
       this.triedAt = Date.now();
@@ -357,7 +581,7 @@ class Sender {
     }
   }
 
-  done() { this.saved = this.total; this.finish(); this.ui.finished(this.files); }
+  done() { this.saved = this.total; this.flying.clear(); this.finish(); this.ui.finished(this.files); }
 
   stop() { this.say({ t: 'stop' }); this.over = true; setTimeout(() => this.finish(), 300); }
 
@@ -369,6 +593,22 @@ class Sender {
     this.bell.ring();
     setTimeout(() => this.peer.destroy(), 500);
   }
+}
+
+function numbered(at, data) {
+  const piece = new Uint8Array(HEADER + data.byteLength);
+  new DataView(piece.buffer).setFloat64(0, at);
+  piece.set(data, HEADER);
+  return piece;
+}
+
+async function readPiece(files, at, length) {
+  let base = 0;
+  for (const file of files) {
+    if (at < base + file.size) return new Uint8Array(await file.slice(at - base, at - base + length).arrayBuffer());
+    base += file.size;
+  }
+  throw new Error('Past the end');
 }
 
 // Yields { at, data } blocks in order, keeping a few disk reads running ahead of the network.
@@ -399,14 +639,17 @@ function readAhead(files, from) {
 /* ---------- receiving ---------- */
 
 class Receiver {
-  constructor(code, ui) {
+  constructor(code, name, ui) {
     this.code = code;
+    this.name = cleanPerson(name);
     this.ui = ui;
     this.files = [];
     this.next = 0;          // every byte before this has arrived
     this.early = new Map(); // pieces that arrived ahead of their turn
     this.epoch = 0;
-    this.token = null;
+    this.keys = null;
+    this.session = null;    // set once the connection is proven to be the sender's
+    this.admitted = false;
     this.started = false;
     this.over = false;
     this.connectAt = Date.now();
@@ -423,7 +666,7 @@ class Receiver {
       this.peer = newPeer();
       this.peer.on('open', () => this.dial());
       this.peer.on('error', (error) => {
-        if (this.over || this.token) return; // while reconnecting, tick() simply tries again
+        if (this.over || this.session) return; // while reconnecting, tick() simply tries again
         if (error.type === 'peer-unavailable') this.giveUp('No files under that code. Check the digits, or ask for a new code.');
         else if (!this.control?.open) this.giveUp('Could not connect. Check your internet connection and try again.');
       });
@@ -436,28 +679,80 @@ class Receiver {
     const connection = this.peer.connect(CONFIG.prefix + this.code, { reliable: true, serialization: 'json' });
     this.control = connection;
     let list = [];
-    connection.on('open', () => {
+    connection.on('open', async () => {
       if (this.control !== connection) { connection.close(); return; }
       this.heard = Date.now();
-      connection.send({ t: 'hello', token: this.token });
+      try {
+        if (this.session) connection.send({ t: 'again', proof: await signConnection(this.session, connection, 'receiver') });
+        else {
+          this.keys = await makeKeys();
+          connection.send({ t: 'hello', name: this.name, commit: await commitment(this.keys) });
+        }
+      } catch { if (this.control === connection && !this.over) this.unsafe(); }
     });
-    connection.on('data', (message) => {
+    inOrder(connection, async (message) => {
       if (this.over || this.control !== connection || !message) return;
       this.heard = Date.now();
-      if (message.t === 'files') list = list.concat(message.part);
-      else if (message.t === 'welcome') this.welcome(message, list);
-      else if (message.t === 'no') this.giveUp('Someone else already used that code. Ask for a new one.');
-      else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
+      if (message.t === 'key') await this.reveal(connection, message);
+      else if (message.t === 'check') await this.check(connection, message);
+      else if (message.t === 'no') this.refused(message.why);
+      if (!this.checked) return; // nothing below counts until the sender is proven
+      if (message.t === 'locked') this.ui.password();
+      else if (message.t === 'wrong') this.ui.password(message.left);
+      else if (message.t === 'files') list = list.concat(message.part);
+      else if (message.t === 'welcome') await this.welcome(connection, message, list);
+      else if (message.t === 'stop') { this.end(); this.ui.stopped('The sender stopped the transfer.'); }
+      if (!this.admitted) return;
+      if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
       else if (message.t === 'lanes-lost') { if (this.lanes?.epoch === message.e) this.restart(); }
       else if (message.t === 'gone') { this.end(); this.ui.failed('The sender\'s file was moved, renamed or deleted, so the download is incomplete.'); }
-      else if (message.t === 'stop') { this.end(); this.ui.stopped('The sender stopped the transfer.'); }
-    });
+    }, () => { if (this.control === connection && !this.over) this.unsafe(); });
     connection.on('close', () => { if (this.control === connection && !this.over) this.dropped(); });
   }
 
-  welcome({ token, count }, list) {
-    this.token = token;
-    if (this.started) { this.restart(); return; }
+  async reveal(connection, { key, nonce }) {
+    if (this.session || !this.keys) return;
+    const session = await makeSession(this.keys.secret, key, { key, nonce }, this.keys, this.name);
+    const proof = await signConnection(session, connection, 'receiver');
+    this.session = session;
+    connection.send({ t: 'reveal', key: this.keys.key, nonce: this.keys.nonce, proof });
+  }
+
+  async check(connection, { proof }) {
+    if (!this.session || this.checked) return;
+    if (!await isConnectionSigned(this.session, connection, 'sender', proof)) throw new Error('Someone in between');
+    this.checked = true;
+    this.ui.waiting(this.session.check);
+  }
+
+  async tryPassword(password) {
+    this.lock = await passwordKey(password, this.session);
+    this.say({ t: 'password', proof: await sign(this.lock, `receiver|${this.session.id}`) });
+  }
+
+  refused(why) {
+    // After a dropped connection the old one may still count as open over there, so keep trying.
+    if (this.started) { this.dropped(); return; }
+    if (why === 'unsafe') this.unsafe();
+    else if (why === 'declined') this.giveUp('The sender declined. Check with them, then ask again.');
+    else if (why === 'password') this.giveUp('Too many wrong passwords, so this code no longer works. Ask for a new one.');
+    else this.giveUp('Someone else is already using that code. Ask for a new one.');
+  }
+
+  unsafe() {
+    if (this.started) { this.dropped(); return; }
+    this.giveUp('The connection could not be proven safe, so it was closed. No files were sent. Try again, and use another network if it keeps happening.');
+  }
+
+  async welcome(connection, { count, proof }, list) {
+    if (this.started) {
+      if (!await isConnectionSigned(this.session, connection, 'sender', proof)) throw new Error('Someone in between');
+      this.restart();
+      return;
+    }
+    if (this.admitted) return;
+    if (this.lock && !await isSigned(this.lock, `sender|${this.session.id}`, proof ?? '')) throw new Error('Sender does not know the password');
+    this.admitted = true;
     this.files = list.slice(0, count).map(({ name, size }) => ({ name: cleanName(name), size: Number(size) }));
     this.total = sum(this.files);
     this.ui.found(this);
@@ -483,6 +778,7 @@ class Receiver {
     this.epoch += 1;
     this.paused = false;
     this.lastPiece = Date.now();
+    this.movedAt = Date.now();
     this.lanes = new Lanes({
       epoch: this.epoch,
       say: (m) => this.say(m),
@@ -503,9 +799,23 @@ class Receiver {
     while (current) {
       this.saver.add(current);
       this.next += current.byteLength - HEADER;
+      this.movedAt = this.lastPiece;
       current = this.early.get(this.next);
       this.early.delete(this.next);
     }
+  }
+
+  // Name the ranges still missing in front of pieces that did arrive.
+  askAgain() {
+    const gaps = [];
+    let from = this.next;
+    for (const at of [...this.early.keys()].sort((a, b) => a - b)) {
+      if (at > from) gaps.push([from, at]);
+      from = at + this.early.get(at).byteLength - HEADER;
+      if (gaps.length === 50) break;
+    }
+    if (!gaps.length) gaps.push([from, this.total]); // nothing arrived early: the very last pieces are missing
+    this.say({ t: 'missing', gaps });
   }
 
   report() {
@@ -533,7 +843,7 @@ class Receiver {
     this.beat = !this.beat;
     if (this.beat) { this.say({ t: 'beat' }); if (this.saver && this.saved > this.reported) { this.reported = this.saved; this.say({ t: 'saved', at: this.saved }); } }
 
-    if (!this.token) { // first connection
+    if (!this.checked) { // first connection
       if (now - this.connectAt > 25_000) {
         this.giveUp('Found no way through to the sender. One of the two networks may block direct connections. Try a different Wi-Fi or a phone hotspot.');
       }
@@ -545,6 +855,7 @@ class Receiver {
     if (this.control?.open) {
       const lanesQuiet = now - this.lastPiece > 12_000 && !this.saver.backlog;
       if ((this.paused && now > this.retryAt) || lanesQuiet) this.restart();
+      else if (this.lanes?.opened && now - this.movedAt > 1000) this.askAgain();
     } else if (now > this.retryAt) {
       if (now - this.tryingSince > 8000) { const old = this.control; this.control = null; old?.close(); this.connect(); }
       this.retryAt = now + 1000;
@@ -573,6 +884,8 @@ class Receiver {
     this.peer?.destroy();
   }
 }
+
+const cleanPerson = (name) => [...String(name ?? '').replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '').trim()].slice(0, 40).join('').trim() || 'Someone';
 
 function cleanName(name) {
   const cleaned = String(name).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200);
@@ -793,10 +1106,16 @@ function showMoving(side, transfer) {
     } else {
       part('speed').textContent = speed ? `${formatSize(speed)}/s` : 'Starting';
       part('left').textContent = speed ? formatTime((total - done) / speed) : 'Working it out';
-      part('status').textContent = 'Keep this tab open until it finishes.';
+      let tip = '';
+      if (transfer.detour) tip = ' No path inside the Wi-Fi was found, so this is going over the internet.';
+      else if (route?.kind === 'internet' && route.delay < 20 && !transfer.near) tip = ' On the same Wi-Fi? Next time the sender can choose "Same Wi-Fi", which is often faster.';
+      part('status').textContent = `Keep this tab open until it finishes.${tip}`;
       if (now - routeAskedAt > 3000 || !route) {
         routeAskedAt = now;
-        transfer.lanes?.route().then((r) => { route = r ?? route; if (route && !transfer.paused) part('route').textContent = route; }).catch(() => {});
+        transfer.lanes?.route().then((found) => {
+          route = found ?? route;
+          if (route && !transfer.paused) part('route').textContent = route.text;
+        }).catch(() => {});
       }
     }
     drawMap(map, share, total ? ahead / total : 1, colours);
@@ -840,6 +1159,9 @@ function startSending(fileList) {
   const files = [...fileList];
   if (!files.length || active) return;
   $('#send-error').textContent = '';
+  $('#send-password').value = '';
+  $('#where-far').checked = true;
+  $('#local-help').hidden = true;
   $('#code').textContent = '\u2007\u2007\u2007\u2007\u2007\u2007';
   $('#copy-link').disabled = true;
   $('#expiry').textContent = 'Getting a code';
@@ -859,6 +1181,7 @@ function startSending(fileList) {
       this.waiting();
     },
     waiting() {
+      show('send', 'code');
       const draw = () => {
         const left = Math.max(0, Math.round((sender.expires - Date.now()) / 1000));
         $('#expiry').textContent = `Works for one person. Runs out in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}.`;
@@ -868,9 +1191,29 @@ function startSending(fileList) {
       everyHalfSecond.add(draw);
       draw();
     },
-    joined() {
+    asking(name, check, locked) {
       everyHalfSecond.delete(expiryTimer);
-      $('#expiry').textContent = 'The other person is connected. Waiting for them to press Download.';
+      $('#ask-title').textContent = `${name} wants your files`;
+      $('#ask-text').textContent = 'Anyone can type any name, so call or message them and ask for the check number on their screen. Allow them only if it matches this one.';
+      $('#send-check').textContent = check;
+      $('#ask-note').textContent = locked ? 'They will need your password next.' : 'They can\'t see your files yet.';
+      $('#ask-buttons').hidden = false;
+      document.title = `${name} wants your files`;
+      show('send', 'ask');
+      $('#ask-title').focus({ preventScroll: true });
+    },
+    passwordWait(name) {
+      $('#ask-buttons').hidden = true;
+      $('#ask-title').textContent = `Waiting for ${name}`;
+      $('#ask-text').textContent = 'They need to type the password you set.';
+      $('#ask-note').textContent = `After ${CONFIG.passwordTries} wrong tries this code stops working.`;
+    },
+    joined(name) {
+      $('#ask-buttons').hidden = true;
+      $('#ask-title').textContent = `${name} is allowed`;
+      $('#ask-text').textContent = 'Waiting for them to press Download.';
+      $('#ask-note').textContent = '';
+      show('send', 'ask');
     },
     moving(s) { showMoving('send', s); },
     finished(list) { active = null; showEnd('send', 'Sent', `${describe(list)}, ${formatSize(sum(list))}, is now on the other person's device. You can close this tab.`, 'Send more files'); },
@@ -879,6 +1222,30 @@ function startSending(fileList) {
   });
   active = sender;
 }
+
+$('#send-password').addEventListener('input', (event) => { if (active instanceof Sender) active.password = event.target.value; });
+for (const choice of document.querySelectorAll('[name="where"]')) {
+  choice.addEventListener('change', () => {
+    const near = $('#where-same').checked;
+    $('#local-help').hidden = !near;
+    if (active instanceof Sender) active.near = near;
+  });
+}
+
+// Browsers hide a device's Wi-Fi address from pages, and many routers then can't match the two devices up.
+// A page that may use the microphone is trusted with the address, so ask for that and switch it straight off.
+$('#local-allow').addEventListener('click', async () => {
+  const button = $('#local-allow');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((track) => track.stop());
+    button.textContent = 'Local path allowed';
+    button.disabled = true;
+  } catch { button.textContent = 'Not allowed. Trying without it'; }
+});
+$('#allow').addEventListener('click', () => active?.allow());
+$('#decline').addEventListener('click', () => active?.decline());
+$('#cancel-ask').addEventListener('click', () => $('#cancel-send').click());
 
 $('#picker').addEventListener('change', (event) => { startSending(event.target.files); event.target.value = ''; });
 $('#cancel-send').addEventListener('click', () => { everyHalfSecond.delete(expiryTimer); active?.stop(); active = null; show('send', 'idle'); });
@@ -911,14 +1278,34 @@ codeInput.addEventListener('input', () => {
   $('#code-error').textContent = '';
 });
 
-function startReceiving(code) {
+function startReceiving(code, name) {
   if (active) return;
   $('#code-error').textContent = '';
   $('#find').disabled = true;
   $('#find').textContent = 'Looking';
   const reset = () => { $('#find').disabled = false; $('#find').textContent = 'Find files'; };
 
-  active = new Receiver(code, {
+  active = new Receiver(code, name, {
+    waiting(check) {
+      reset();
+      $('#wait-title').textContent = 'Waiting for the sender to allow you';
+      $('#wait-text').textContent = 'Tell them this check number by phone or chat. They should see the same one. If it differs, press Cancel.';
+      $('#receive-check').textContent = check;
+      $('#password-form').hidden = true;
+      $('#password-input').value = '';
+      $('#password-error').textContent = '';
+      show('receive', 'wait');
+      $('#wait-title').focus({ preventScroll: true });
+    },
+    password(left) {
+      $('#wait-title').textContent = 'Type the password';
+      $('#wait-text').textContent = 'The sender allowed you and set a password. Ask them for it.';
+      $('#password-form').hidden = false;
+      $('#unlock').disabled = false;
+      $('#password-error').textContent = left ? `Wrong password. ${left} ${left === 1 ? 'try' : 'tries'} left.` : '';
+      $('#password-input').select();
+      $('#password-input').focus();
+    },
     async found(receiver) {
       reset();
       listFiles($('#receive-files'), receiver.files);
@@ -943,16 +1330,28 @@ $('#code-form').addEventListener('submit', (event) => {
   event.preventDefault();
   const digits = codeInput.value.replace(/\D/g, '');
   if (digits.length !== 6) { $('#code-error').textContent = 'The code has 6 digits.'; codeInput.focus(); return; }
-  startReceiving(digits);
+  const name = $('#name-input').value.trim();
+  if (!name) { $('#code-error').textContent = 'Type your name, so the sender knows who is asking.'; $('#name-input').focus(); return; }
+  startReceiving(digits, name);
 });
+$('#password-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const password = $('#password-input').value;
+  if (!password || !(active instanceof Receiver)) return;
+  $('#unlock').disabled = true;
+  $('#password-error').textContent = '';
+  active.tryPassword(password);
+});
+$('#cancel-wait').addEventListener('click', () => $('#cancel-receive').click());
 $('#cancel-receive').addEventListener('click', () => { active?.end(); active = null; show('receive', 'idle'); });
 
 function openFromLink() {
   const match = location.hash.match(/^#(\d{6})$/);
   if (!match) return;
   history.replaceState(null, '', location.pathname + location.search);
+  if (active) return;
   codeInput.value = `${match[1].slice(0, 3)} ${match[1].slice(3)}`;
-  startReceiving(match[1]);
+  $('#name-input').focus();
 }
 addEventListener('hashchange', openFromLink);
 openFromLink();
