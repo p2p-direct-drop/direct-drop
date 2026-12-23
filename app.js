@@ -16,11 +16,14 @@ const CONFIG = {
   // people are. Many lanes keep the total up.
   // window = how far the sender may run ahead of what the receiver has saved.
   lanes: 48,
-  relayLanes: 16,            // how many of them may fall back to the relay
+  farLanes: 120,             // used instead when a round trip takes longer than farDelay
+  farDelay: 80,              // ms
+  relayTcpLanes: 8,          // how many may also try the relay over TCP, for networks that block UDP
+  scoutEvery: 30_000,        // while on the relay, look this often for a direct path
   window: 128 * MB,
   piece: 32 * KB,            // size of one numbered piece
   laneBuffer: 128 * KB,      // how much may queue inside each lane; short, so a slow lane never holds much back
-  localTry: 8000,            // on "Same Wi-Fi", look this long for a local path before using the internet
+  directTry: 8000,           // give up on a local or direct path after this long, and allow everything again
   codeMinutes: 10,           // an unused code stops working after this long
   blockedAfter: 22_000,      // someone found us but no connection opened for this long = blocked
   passwordTries: 5,          // wrong passwords allowed before the code stops working
@@ -223,11 +226,14 @@ function logConnection(connection, record) {
 /* ---------- connections ---------- */
 
 // With no servers to ask, a connection can only use addresses inside the same network.
-// Only some lanes may use the relay, because each one takes up a place on that server.
-function rtcConfig({ localOnly = false, relay = true } = {}) {
-  const servers = CONFIG.iceServers;
-  if (localOnly) return { iceServers: [] };
-  return { iceServers: relay ? servers : servers.filter(({ urls }) => ![urls].flat().some((url) => /^turns?:/.test(url))) };
+// only: 'local' = addresses inside the network, 'direct' = no relay, otherwise every way there is.
+function rtcConfig({ only = null, relayTcp = true } = {}) {
+  if (only === 'local') return { iceServers: [] };
+  const isRelay = (url) => /^turns?:/.test(url);
+  const iceServers = CONFIG.iceServers
+    .map((server) => ({ ...server, urls: [server.urls].flat().filter((url) => !isRelay(url) || (only !== 'direct' && (relayTcp || !/tcp/.test(url)))) }))
+    .filter(({ urls }) => urls.length);
+  return { iceServers };
 }
 
 const newPeer = (id) => {
@@ -249,10 +255,12 @@ async function routeOf(pc) {
   return { kind: 'direct', delay, text: `Direct (${delay} ms)` };
 }
 
+const isScout = (epoch) => String(epoch).startsWith('scout-');
+
 // A set of parallel WebRTC connections. The sender offers, the receiver answers.
 class Lanes {
-  constructor({ record, epoch, localOnly, say, onOpen, onData, onRoom, onLost }) {
-    Object.assign(this, { record, epoch, localOnly, say, onOpen, onData, onRoom, onLost });
+  constructor({ record, epoch, only, say, onOpen, onData, onRoom, onLost }) {
+    Object.assign(this, { record, epoch, only, say, onOpen, onData, onRoom, onLost });
     this.lanes = [];
     this.closed = false;
   }
@@ -263,13 +271,13 @@ class Lanes {
       this.wire(lane, lane.pc.createDataChannel('lane', { ordered: false }));
       lane.pc.createOffer()
         .then((d) => lane.pc.setLocalDescription(d))
-        .then(() => this.say({ t: 'sdp', e: this.epoch, i, local: this.localOnly, d: lane.pc.localDescription.toJSON() }))
+        .then(() => this.say({ t: 'sdp', e: this.epoch, i, only: this.only, d: lane.pc.localDescription.toJSON() }))
         .catch(() => this.drop(lane));
     }
   }
 
   make(i) {
-    const pc = new RTCPeerConnection(rtcConfig({ localOnly: this.localOnly, relay: i < CONFIG.relayLanes }));
+    const pc = new RTCPeerConnection(rtcConfig({ only: this.only, relayTcp: i < CONFIG.relayTcpLanes }));
     const lane = { i, pc, channel: null, early: [] };
     pc.onicecandidate = ({ candidate }) => {
       if (candidate) this.say({ t: 'ice', e: this.epoch, i, c: candidate.toJSON() });
@@ -285,7 +293,7 @@ class Lanes {
     lane.channel = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = CONFIG.laneBuffer / 2;
-    channel.onopen = () => { if (!this.closed) { if (!this.opened) this.record.log(`Round ${this.epoch}: first lane open${this.localOnly ? ', local only' : ''}`); this.opened = true; this.onOpen?.(lane); } };
+    channel.onopen = () => { if (!this.closed) { if (!this.opened) this.record.log(`Round ${this.epoch}: first lane open${this.only ? `, ${this.only} paths only` : ''}. Paths: ${this.paths}`); this.opened = true; this.onOpen?.(lane); } };
     channel.onmessage = ({ data }) => { if (!this.closed) this.onData?.(data); };
     channel.onbufferedamountlow = () => this.onRoom?.();
     channel.onclose = () => this.drop(lane);
@@ -293,7 +301,7 @@ class Lanes {
 
   async hear(message) {
     if (this.closed || message.e !== this.epoch) return;
-    if (message.local) this.localOnly = true;
+    if (message.only) this.only = message.only;
     let lane = this.lanes[message.i];
     if (lane?.gone) return;
     try {
@@ -333,6 +341,8 @@ class Lanes {
     const lane = this.lanes.find(({ channel }) => channel?.readyState === 'open');
     return lane ? routeOf(lane.pc) : null;
   }
+
+  get paths() { return describePaths({ peerConnection: this.lanes[0]?.pc }); }
 
   get openCount() { return this.lanes.filter((lane) => lane?.channel?.readyState === 'open').length; }
 
@@ -432,9 +442,12 @@ async function allowLocalPath() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     stream.getTracks().forEach((track) => track.stop());
-    return true;
-  } catch { return false; }
+    microphone = true;
+  } catch { microphone = false; }
+  active?.record.log(`Local path ${microphone ? 'allowed' : 'not allowed'} on this side`);
+  return microphone;
 }
+let microphone = null; // what the person answered, if asked
 
 // What each side offered as ways to reach it. Kinds only, never addresses, so it is safe to share.
 function describePaths(connection) {
@@ -466,6 +479,8 @@ class Sender {
     this.admitted = false; // allowed in, and past the password if there is one
     this.password = '';
     this.near = false;     // "Same Wi-Fi": look for a path inside the network first
+    this.only = null;      // kind of path to insist on for the next round
+    this.switches = 0;
     this.chosenNear = false; // stays true when no local path was found
     this.waits = { read: 0, network: 0, save: 0 }; // where the time goes, in ms
     this.flying = new Map(); // pieces sent but not yet saved over there
@@ -538,7 +553,8 @@ class Sender {
     else if (message.t === 'password') await this.tryPassword(connection, message);
     if (!this.admitted) return; // nothing below is open to someone who hasn't been allowed in
     if (message.t === 'start') this.start(message);
-    else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
+    else if (message.t === 'sdp' || message.t === 'ice') (isScout(message.e) ? this.scout : this.lanes)?.hear(message);
+    else if (message.t === 'scout') this.lookForDirect();
     else if (message.t === 'saved') { this.landed(message.at); this.unsaved = message.unsaved ?? 0; this.bell.ring(); }
     else if (message.t === 'missing') this.resend(message.gaps)
     else if (message.t === 'done') this.done();
@@ -610,7 +626,8 @@ class Sender {
     const list = this.files.map((f) => ({ name: f.name, size: f.size }));
     // Long file lists are split up, because one control message has a size limit.
     for (let i = 0; i < list.length; i += 25) this.say({ t: 'files', part: list.slice(i, i + 25) });
-    this.say({ t: 'welcome', count: list.length, proof });
+    this.only = this.near ? 'local' : null;
+    this.say({ t: 'welcome', count: list.length, proof, near: this.near });
     this.ui.joined(this.guest.name);
   }
 
@@ -644,30 +661,72 @@ class Sender {
 
   start({ from, e }) {
     this.record.begin();
-    this.record.log(`Round ${e}: sending from ${formatSize(from)}${this.near ? ', Same Wi-Fi' : ''}`);
+    this.record.log(`Round ${e}: sending from ${formatSize(from)}${this.only ? `, ${this.only} paths only` : ''}`);
     this.lanes?.close();
     if (!this.started) { this.started = true; keepAwake.on(); this.ui.moving(this); }
     this.sent = from;
     this.saved = from;
     this.paused = false;
     this.flying.clear();
-    const { near } = this;
+    const { only } = this;
+    this.scout?.close();
+    this.scout = null;
+    this.scoutedAt = Date.now();
     const lanes = new Lanes({
       record: this.record,
       epoch: e,
-      localOnly: near,
+      only,
       say: (m) => this.say(m),
       onOpen: () => { if (!lanes.pumping) { lanes.pumping = true; this.pump(lanes); } this.bell.ring(); },
       onRoom: () => this.bell.ring(),
       onLost: () => {
-        if (near && !lanes.opened) { this.near = false; this.detour = true; this.record.log('No local path found, using the internet'); }
+        if (only && !lanes.opened) {
+          this.only = null;
+          if (only === 'local') this.detour = true;
+          this.record.log(`No ${only} path found, allowing every path`);
+        }
         this.say({ t: 'lanes-lost', e });
         this.pause();
       },
     });
     this.lanes = lanes;
-    lanes.offer(CONFIG.lanes);
-    if (near) setTimeout(() => { if (!lanes.opened) lanes.lost(); }, CONFIG.localTry);
+    // The first connection already shows how far apart the two are.
+    routeOf(this.control.peerConnection).catch(() => null).then((route) => {
+      if (lanes.closed) return;
+      const count = only !== 'local' && route?.delay > CONFIG.farDelay ? CONFIG.farLanes : CONFIG.lanes;
+      this.record.log(`Round ${e}: opening ${count} lanes (${route?.delay ?? '?'} ms)`);
+      lanes.offer(count);
+    });
+    if (only) setTimeout(() => { if (!lanes.opened) lanes.lost(); }, CONFIG.directTry);
+  }
+
+  // While the relay carries the files, try one extra lane that isn't allowed to use it. If it opens,
+  // there is a direct path after all, so start a new round that insists on it.
+  lookForDirect() {
+    if (this.over || this.paused || this.scout || this.route?.kind !== 'relay' || this.switches >= 3) return;
+    this.scouts = (this.scouts ?? 0) + 1;
+    this.scoutedAt = Date.now();
+    const scout = new Lanes({
+      record: this.record,
+      epoch: `scout-${this.scouts}`,
+      only: 'direct',
+      say: (m) => this.say(m),
+      onOpen: () => {
+        this.switches += 1;
+        this.record.log('Direct path found, leaving the relay');
+        this.only = 'direct';
+        this.route = null;
+        const { epoch } = this.lanes;
+        scout.close();
+        this.scout = null;
+        this.say({ t: 'lanes-lost', e: epoch });
+        this.pause();
+      },
+      onLost: () => { if (this.scout === scout) this.scout = null; },
+    });
+    this.scout = scout;
+    scout.offer(1);
+    setTimeout(() => { if (!scout.closed) { scout.close(); if (this.scout === scout) this.scout = null; } }, 12_000);
   }
 
   landed(at) {
@@ -761,6 +820,7 @@ class Sender {
       this.ui.failed('The code ran out because nobody used it. Choose the files again to get a new one.');
       return;
     }
+    if (this.route?.kind === 'relay' && Date.now() - (this.scoutedAt ?? 0) > CONFIG.scoutEvery) this.lookForDirect();
     this.beat = !this.beat;
     if (this.beat) {
       this.judge();
@@ -802,6 +862,7 @@ class Sender {
     document.removeEventListener('visibilitychange', this.onVisible);
     keepAwake.off();
     this.lanes?.close();
+    this.scout?.close();
     this.bell.ring();
     setTimeout(() => this.peer.destroy(), 500);
   }
@@ -920,7 +981,8 @@ class Receiver {
       else if (message.t === 'welcome') await this.welcome(connection, message, list);
       else if (message.t === 'stop') { this.end(); this.ui.stopped('The sender stopped the transfer.'); }
       if (!this.admitted) return;
-      if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
+      if ((message.t === 'sdp' || message.t === 'ice') && isScout(message.e)) this.answerScout(message);
+      else if (message.t === 'sdp' || message.t === 'ice') this.lanes?.hear(message);
       else if (message.t === 'lanes-lost') { if (this.lanes?.epoch === message.e) this.restart(); }
       else if (message.t === 'gone') { this.end(); this.ui.failed('The sender\'s file was moved, renamed or deleted, so the download is incomplete.'); }
     }, () => { if (this.control === connection && !this.over) this.unsafe(); });
@@ -963,7 +1025,17 @@ class Receiver {
     this.giveUp('The connection could not be proven safe, so it was closed. No files were sent. Try again, and use another network if it keeps happening.');
   }
 
-  async welcome(connection, { count, proof }, list) {
+  answerScout(message) {
+    if (this.scout?.epoch !== message.e) {
+      this.scout?.close();
+      this.scout = new Lanes({ record: this.record, epoch: message.e, only: 'direct', say: (m) => this.say(m) });
+    }
+    this.scout.hear(message);
+  }
+
+  lookForDirect() { this.say({ t: 'scout' }); }
+
+  async welcome(connection, { count, proof, near }, list) {
     if (this.started) {
       if (!await isConnectionSigned(this.session, connection, 'sender', proof)) throw new Error('Someone in between');
       this.restart();
@@ -972,6 +1044,7 @@ class Receiver {
     if (this.admitted) return;
     if (this.lock && !await isSigned(this.lock, `sender|${this.session.id}`, proof ?? '')) throw new Error('Sender does not know the password');
     this.admitted = true;
+    this.chosenNear = near;
     this.files = list.slice(0, count).map(({ name, size }) => ({ name: cleanName(name), size: Number(size) }));
     this.total = sum(this.files);
     this.record.about(this.files);
@@ -1112,6 +1185,7 @@ class Receiver {
     keepAwake.off();
     this.saver?.abort();
     this.lanes?.close();
+    this.scout?.close();
     this.peer?.destroy();
   }
 }
@@ -1313,6 +1387,12 @@ function showMoving(side, transfer) {
   };
   show(side, 'moving');
 
+  part('go-local').onclick = async () => {
+    part('go-local').disabled = true;
+    await allowLocalPath();
+    transfer.lookForDirect();
+  };
+
   const samples = [];
   const map = part('map');
   const style = getComputedStyle(views[side]);
@@ -1351,7 +1431,14 @@ function showMoving(side, transfer) {
       part('left').textContent = speed ? formatTime((total - done) / speed) : 'Working it out';
       part('limit').textContent = LIMITS[transfer.limit] ?? 'Working it out';
       let tip = '';
-      if (transfer.chosenNear && route?.delay > 60) tip = ' These devices are not on a direct path, even though "Same Wi-Fi" is chosen. If either one uses a VPN or mobile data, turn it off and send again.';
+      const relayed = route?.kind === 'relay';
+      part('go-local').hidden = !relayed || Boolean(microphone);
+      if (relayed) {
+        tip = ' This goes through a relay server on the internet, because no direct path was found. The page keeps looking for one and switches by itself.';
+        if (!microphone) tip += ' On the same Wi-Fi? Press "Allow a local path" on both devices, and turn off any VPN.';
+        else if (!transfer.lanes?.paths.split(';')[0].includes('local')) tip += ' This browser is hiding the Wi-Fi address. In Brave, open Settings, search for "WebRTC", and set the IP handling policy to "Default".';
+        else tip += ' On the same Wi-Fi? Turn off any VPN on both devices.';
+      } else if (transfer.chosenNear && route?.delay > 60) tip = ' These devices are not on a direct path, even though "Same Wi-Fi" is chosen. If either one uses a VPN or mobile data, turn it off and send again.';
       else if (transfer.detour) tip = ' No path inside the Wi-Fi was found, so this is going over the internet.';
       else if (route?.kind === 'internet' && route.delay < 20 && !transfer.chosenNear) tip = ' On the same Wi-Fi? Next time the sender can choose "Same Wi-Fi", which is often faster.';
       else if (route?.delay > 150) tip = ' The connection takes a long way round. If either side uses a VPN, turning it off usually helps.';
@@ -1360,6 +1447,7 @@ function showMoving(side, transfer) {
         routeAskedAt = now;
         transfer.lanes?.route().then((found) => {
           route = found ?? route;
+          transfer.route = route;
           if (route && !transfer.paused) part('route').textContent = route.text;
         }).catch(() => {});
       }
@@ -1486,6 +1574,7 @@ for (const choice of document.querySelectorAll('[name="where"]')) {
     const near = $('#where-same').checked;
     $('#local-help').hidden = !near;
     if (active instanceof Sender) { active.near = near; active.chosenNear = near; }
+    if (near && !$('#local-allow').disabled) $('#local-allow').click();
   });
 }
 
@@ -1531,7 +1620,6 @@ codeInput.addEventListener('input', () => {
 });
 
 let blockedCode = null;  // the last code that found a sender but got no connection
-let microphone = null;   // what the person answered here, if asked
 
 function startReceiving(code, name) {
   if (active) return;
@@ -1567,8 +1655,23 @@ function startReceiving(code, name) {
       listFiles($('#receive-files'), receiver.files);
       $('#found-title').textContent = receiver.files.length === 1 ? 'One file is ready' : `${receiver.files.length} files are ready`;
       $('#download').textContent = `Download ${formatSize(receiver.total)}`;
-      $('#download').onclick = () => receiver.begin();
+      $('#download').onclick = async () => {
+        $('#download').disabled = true;
+        // Same Wi-Fi: this side's address helps too. Don't wait forever for an answer.
+        if (receiver.chosenNear && !microphone) await Promise.race([allowLocalPath(), new Promise((resolve) => { setTimeout(resolve, 20_000); })]);
+        $('#download').disabled = false;
+        if (!receiver.over) receiver.begin();
+      };
+      $('#receive-near').hidden = !receiver.chosenNear || Boolean(microphone);
+      $('#receive-far').hidden = receiver.chosenNear || Boolean(microphone);
       show('receive', 'found');
+      $('#receive-local').textContent = 'Allow a local path';
+      $('#receive-local').disabled = false;
+      $('#receive-local').onclick = async () => {
+        const allowed = await allowLocalPath();
+        $('#receive-local').textContent = allowed ? 'Local path allowed' : 'Not allowed. You can still download';
+        $('#receive-local').disabled = allowed;
+      };
       const toDisk = await diskReady;
       const warning = $('#memory-warning');
       warning.hidden = Boolean(toDisk) || receiver.total < 500 * MB;
@@ -1593,7 +1696,7 @@ function startReceiving(code, name) {
       $('#blocked-help').hidden = false;
       $('#local-retry').onclick = async () => {
         $('#local-retry').disabled = true;
-        microphone = await allowLocalPath();
+        await allowLocalPath();
         $('#local-retry').disabled = false;
         startReceiving(code, name);
       };

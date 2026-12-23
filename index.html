@@ -112,6 +112,11 @@
         <button class="btn" id="download">Download</button>
         <button class="btn quiet" id="cancel-receive">Cancel</button>
       </div>
+      <p class="help" id="receive-near" hidden>You're on the same Wi-Fi, so your browser may ask for the microphone when you press Download. Allow it for the best speed. Browsers only reveal a device's Wi-Fi address to pages with that permission, and nothing is recorded.</p>
+      <div class="field" id="receive-far">
+        <p class="help">On the same Wi-Fi as the sender? Allow a local path before you download. It asks for the microphone, because browsers only reveal a device's Wi-Fi address to pages with that permission. Nothing is recorded.</p>
+        <button class="btn quiet" type="button" id="receive-local">Allow a local path</button>
+      </div>
       <p class="note">Only download files from someone you know.</p>
     </div>
 
@@ -147,7 +152,10 @@
     <div><dt>Speed is limited by</dt><dd class="limit">Working it out</dd></div>
   </dl>
   <p class="status" role="status"></p>
-  <button class="btn quiet stop">Stop transfer</button>
+  <div class="row">
+    <button class="btn go-local" type="button" hidden>Allow a local path</button>
+    <button class="btn quiet stop" type="button">Stop transfer</button>
+  </div>
 </template>
 
 <noscript><p class="noscript">Direct Drop needs JavaScript turned on.</p></noscript>

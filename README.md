@@ -14,7 +14,7 @@ A code works for one person and runs out after 10 minutes if nobody uses it.
 
 ### Same Wi-Fi or different Wi-Fi
 
-The sender picks one under the code. "Same Wi-Fi" looks for a path inside the network first, and uses the internet if there is none. Browsers hide a device's Wi-Fi address unless the page may use the microphone, so the page offers to ask for that permission. The microphone is switched off again at once and nothing is recorded. If a connection is blocked, the receiver is offered the same thing.
+The sender picks one under the code. "Same Wi-Fi" looks for a path inside the network first, and uses the internet if there is none. Browsers hide a device's Wi-Fi address unless the page may use the microphone, so the page offers to ask for that permission. The microphone is switched off again at once and nothing is recorded. The receiver is asked for the same thing before downloading.
 
 During a transfer the page shows what limits the speed: the network, reading the file, or saving it.
 
@@ -32,8 +32,8 @@ During a transfer the page shows what limits the speed: the network, reading the
 ## How it works
 
 - A [PeerJS](https://peerjs.com) server introduces the two browsers. The files do not go through it.
-- If the two devices can't reach each other directly, a relay server passes the encrypted data along without storing it.
-- The files travel over 48 parallel WebRTC connections, which are always encrypted. A lost packet slows a single connection down, most of all over long distances, so many of them keep the total speed up. A piece that gets stuck is sent again on another one.
+- If the two devices can't reach each other directly, a relay server passes the encrypted data along without storing it. The page keeps looking for a direct path meanwhile, and switches to it if one turns up.
+- The files travel over 48 parallel WebRTC connections (120 over long distances), which are always encrypted. A lost packet slows a single connection down, most of all over long distances, so many of them keep the total speed up. A piece that gets stuck is sent again on another one.
 - The sender reads the file from disk a few MB at a time, and the receiver writes it to disk as it arrives (through the service worker in `sw.js`). Neither side holds the whole file in memory.
 
 ## Limits
